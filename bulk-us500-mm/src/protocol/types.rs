@@ -127,14 +127,32 @@ pub struct OrderResponseData {
     pub statuses: Vec<Value>,
 }
 
-/// 从 statuses 数组中每个外部标记单键对象解析出的强类型状态
+/// 从 statuses 数组中每个外部标记单键对象解析出的强类型状态。
+///
+/// 官方非终态（订单仍在场上）为 `resting` / `working` / `modified` / `triggered`。
+/// 被动 ALO 挂单成功的 place ack 是 `resting`，且通常只有 `{oid}`。
 #[derive(Debug, Clone)]
 pub enum OrderActionStatus {
+    /// 已挂在盘上。文档字段只有 `oid`；若回执额外带了 `remainingSz` 则保留。
+    Resting {
+        oid: String,
+        remaining_sz: Option<SignedQty>,
+    },
+    /// 部分成交后仍挂在盘上（`remainingSz` 带符号，负 = 卖）。
     Working {
         oid: String,
         filled_sz: SignedQty,
         remaining_sz: SignedQty,
         vwap: Option<f64>,
+    },
+    /// 已有订单改量后仍在场上。
+    Modified {
+        oid: String,
+        new_sz: Option<SignedQty>,
+    },
+    /// 条件单根已触发，订单仍未结束。
+    Triggered {
+        oid: String,
     },
     Filled {
         oid: String,
@@ -186,46 +204,72 @@ impl OrderActionStatus {
         };
         let s = |k: &str| body.get(k).and_then(Value::as_str).map(str::to_string);
         let f = |k: &str| body.get(k).and_then(Value::as_f64);
+        let oid = || s("oid").unwrap_or_default();
 
-        match tag.as_str() {
-            "working" => Self::Working {
-                oid: s("oid").unwrap_or_default(),
+        if tag.eq_ignore_ascii_case("resting") {
+            return Self::Resting {
+                oid: oid(),
+                remaining_sz: f("remainingSz").map(SignedQty),
+            };
+        }
+        if tag.eq_ignore_ascii_case("working") {
+            return Self::Working {
+                oid: oid(),
                 filled_sz: SignedQty(f("filledSz").unwrap_or(0.0)),
                 remaining_sz: SignedQty(f("remainingSz").unwrap_or(0.0)),
                 vwap: f("vwap"),
-            },
-            "filled" => Self::Filled {
-                oid: s("oid").unwrap_or_default(),
+            };
+        }
+        if tag.eq_ignore_ascii_case("modified") {
+            return Self::Modified {
+                oid: oid(),
+                new_sz: f("newSz").map(SignedQty),
+            };
+        }
+        if tag.eq_ignore_ascii_case("triggered") {
+            return Self::Triggered { oid: oid() };
+        }
+        if tag.eq_ignore_ascii_case("filled") {
+            return Self::Filled {
+                oid: oid(),
                 total_sz: SignedQty(f("totalSz").unwrap_or(0.0)),
                 avg_px: f("avgPx").unwrap_or(0.0),
-            },
-            "partiallyFilled" => Self::PartiallyFilled {
-                oid: s("oid").unwrap_or_default(),
+            };
+        }
+        if tag.eq_ignore_ascii_case("partiallyFilled") {
+            return Self::PartiallyFilled {
+                oid: oid(),
                 filled_sz: f("filledSz").or_else(|| f("totalSz")).map(SignedQty),
                 remaining_sz: f("remainingSz").map(SignedQty),
                 avg_px: f("avgPx").or_else(|| f("vwap")),
-            },
-            "rejectedCrossing" => Self::RejectedCrossing {
-                oid: s("oid").unwrap_or_default(),
-            },
-            "rejectedDuplicate" => Self::RejectedDuplicate {
-                oid: s("oid").unwrap_or_default(),
-            },
-            "rejectedRiskLimit" => Self::RejectedRiskLimit {
-                oid: s("oid").unwrap_or_default(),
+            };
+        }
+        if tag.eq_ignore_ascii_case("rejectedCrossing") {
+            return Self::RejectedCrossing { oid: oid() };
+        }
+        if tag.eq_ignore_ascii_case("rejectedDuplicate") {
+            return Self::RejectedDuplicate { oid: oid() };
+        }
+        if tag.eq_ignore_ascii_case("rejectedRiskLimit") {
+            return Self::RejectedRiskLimit {
+                oid: oid(),
                 reason: s("reason"),
-            },
-            "rejectedInvalid" => Self::RejectedInvalid {
-                oid: s("oid").unwrap_or_default(),
+            };
+        }
+        if tag.eq_ignore_ascii_case("rejectedInvalid") {
+            return Self::RejectedInvalid {
+                oid: oid(),
                 reason: s("reason"),
-            },
-            "error" => Self::Error {
+            };
+        }
+        if tag.eq_ignore_ascii_case("error") {
+            return Self::Error {
                 message: s("message").unwrap_or_else(|| body.to_string()),
-            },
-            other => Self::Other {
-                tag: other.to_string(),
-                raw: body.clone(),
-            },
+            };
+        }
+        Self::Other {
+            tag: tag.to_string(),
+            raw: body.clone(),
         }
     }
 }
@@ -237,7 +281,7 @@ impl OrderActionStatus {
 #[derive(Debug, Clone, Deserialize)]
 pub struct WsOrderUpdate {
     pub ot: Option<String>,
-    /// 字符串形式：working / filled / partiallyFilled / rejectedCrossing / cancelled 等
+    /// 字符串形式：resting / working / modified / triggered / filled / cancelled 等
     pub status: String,
     pub sym: String,
     /// 注意：WS orderUpdate 用 oid
@@ -270,9 +314,19 @@ pub struct WsOrderUpdate {
 }
 
 impl WsOrderUpdate {
+    /// 订单仍在场上时不应从本地活单缓存删除。
+    /// 官方非终态：`resting` / `working` / `modified` / `triggered`。
+    /// `open` / `accepted` 保留为既有兼容别名。
     pub fn is_terminal(&self) -> bool {
-        !matches!(self.status.as_str(), "working" | "open" | "accepted")
+        !is_nonterminal_order_status(&self.status)
     }
+}
+
+pub fn is_nonterminal_order_status(status: &str) -> bool {
+    matches!(
+        status.to_ascii_lowercase().as_str(),
+        "resting" | "working" | "modified" | "triggered" | "open" | "accepted"
+    )
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -407,6 +461,79 @@ mod tests {
             }
             other => panic!("unexpected variant: {:?}", other),
         }
+    }
+
+    #[test]
+    fn parses_resting_place_ack_with_oid_only() {
+        let raw = json!({"resting": {"oid": "Fpa3oVuL3UzjNANAMZZdmrn6D1Zhk83GmBuJpuAWG51F"}});
+        match OrderActionStatus::parse_value(&raw) {
+            OrderActionStatus::Resting { oid, remaining_sz } => {
+                assert_eq!(oid, "Fpa3oVuL3UzjNANAMZZdmrn6D1Zhk83GmBuJpuAWG51F");
+                assert!(remaining_sz.is_none());
+            }
+            other => panic!("unexpected variant: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn parses_accepted_open_status_tags_case_insensitively() {
+        let resting = OrderActionStatus::parse_value(&json!({"Resting": {"oid": "r1"}}));
+        assert!(matches!(resting, OrderActionStatus::Resting { oid, .. } if oid == "r1"));
+
+        let modified = OrderActionStatus::parse_value(
+            &json!({"modified": {"oid": "m1", "oldSz": 0.01, "newSz": -0.02}}),
+        );
+        match modified {
+            OrderActionStatus::Modified { oid, new_sz } => {
+                assert_eq!(oid, "m1");
+                let sz = new_sz.expect("newSz");
+                assert!(sz.is_sell());
+                assert!((sz.abs() - 0.02).abs() < 1e-12);
+            }
+            other => panic!("unexpected variant: {:?}", other),
+        }
+
+        let triggered = OrderActionStatus::parse_value(&json!({"TRIGGERED": {"oid": "t1"}}));
+        assert!(matches!(triggered, OrderActionStatus::Triggered { oid } if oid == "t1"));
+    }
+
+    #[test]
+    fn unknown_place_status_is_not_an_accepted_open_order() {
+        let raw = json!({"accepted": {"seq": 1}});
+        match OrderActionStatus::parse_value(&raw) {
+            OrderActionStatus::Other { tag, .. } => assert_eq!(tag, "accepted"),
+            other => panic!("unexpected variant: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn resting_order_update_is_not_terminal() {
+        let resting = WsOrderUpdate {
+            ot: Some("limit".into()),
+            status: "resting".into(),
+            sym: "US500-USD".into(),
+            oid: "oid_1".into(),
+            px: 7350.0,
+            orig_sz: SignedQty(0.01),
+            sz: SignedQty(0.01),
+            fill_sz: 0.0,
+            vwap: None,
+            tif: None,
+            r: None,
+            mk: None,
+            trigger: None,
+            ts: None,
+            iso: None,
+            reason: None,
+        };
+        assert!(!resting.is_terminal());
+        assert!(!is_nonterminal_order_status("filled"));
+        assert!(!is_nonterminal_order_status("cancelled"));
+        assert!(!is_nonterminal_order_status("rejectedCrossing"));
+        assert!(is_nonterminal_order_status("RESTING"));
+        assert!(is_nonterminal_order_status("working"));
+        assert!(is_nonterminal_order_status("modified"));
+        assert!(is_nonterminal_order_status("triggered"));
     }
 
     #[test]
