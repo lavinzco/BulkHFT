@@ -1,7 +1,7 @@
 use crate::config::{ExchangeConfig, RiskConfig};
 use crate::execution::signer::BulkSigner;
 use crate::protocol::types::{
-    FullAccountData, FullAccountEnvelope, MarketRules, OrderActionStatus, OrderResponse,
+    FullAccountData, FullAccountEnvelope, MarketRules, OrderActionStatus, OrderResponse, SignedQty,
 };
 use crate::strategy::quote_engine::DesiredQuote;
 use anyhow::{Context, Result};
@@ -360,8 +360,9 @@ impl BulkExecutor {
             }
         }
 
-        // 2. 处理新报价回执：必须明确解析到带非空 oid 的 Working，否则标记 unsynced 禁止继续盲挂
-        let mut working_parsed = 0usize;
+        // 2. 处理新报价回执：必须解析到带非空 oid 的仍在场上状态
+        //    （resting / working / modified / triggered）。缺 oid 或未知标签仍标记 unsynced。
+        let mut live_parsed = 0usize;
         let mut known_non_resting = 0usize;
         let mut unexpected_or_missing_oid = false;
 
@@ -370,25 +371,45 @@ impl BulkExecutor {
             .zip(body.data.statuses[cancel_oids.len()..expected].iter())
         {
             match OrderActionStatus::parse_value(st_val) {
+                OrderActionStatus::Resting { oid, remaining_sz } => {
+                    self.note_accepted_open_order(
+                        q,
+                        oid,
+                        remaining_sz,
+                        &mut live_parsed,
+                        &mut unexpected_or_missing_oid,
+                    );
+                }
                 OrderActionStatus::Working {
                     oid,
                     remaining_sz,
                     ..
                 } => {
-                    if oid.is_empty() {
-                        unexpected_or_missing_oid = true;
-                    } else {
-                        working_parsed += 1;
-                        self.live_orders.insert(
-                            oid.clone(),
-                            LiveOrder {
-                                oid,
-                                is_buy: !remaining_sz.is_sell(),
-                                price: q.price,
-                                remaining_abs_sz: remaining_sz.abs(),
-                            },
-                        );
-                    }
+                    self.note_accepted_open_order(
+                        q,
+                        oid,
+                        Some(remaining_sz),
+                        &mut live_parsed,
+                        &mut unexpected_or_missing_oid,
+                    );
+                }
+                OrderActionStatus::Modified { oid, new_sz } => {
+                    self.note_accepted_open_order(
+                        q,
+                        oid,
+                        new_sz,
+                        &mut live_parsed,
+                        &mut unexpected_or_missing_oid,
+                    );
+                }
+                OrderActionStatus::Triggered { oid } => {
+                    self.note_accepted_open_order(
+                        q,
+                        oid,
+                        None,
+                        &mut live_parsed,
+                        &mut unexpected_or_missing_oid,
+                    );
                 }
                 OrderActionStatus::RejectedCrossing { oid } => {
                     known_non_resting += 1;
@@ -422,16 +443,15 @@ impl BulkExecutor {
         }
 
         if !new_quotes.is_empty()
-            && (unexpected_or_missing_oid
-                || working_parsed + known_non_resting != new_quotes.len())
+            && (unexpected_or_missing_oid || live_parsed + known_non_resting != new_quotes.len())
         {
             self.mark_orders_unsynced("order_response_missing_working_oid");
             tracing::warn!(
                 submitted_quotes = new_quotes.len(),
-                working_parsed,
+                live_parsed,
                 known_non_resting,
                 summary = %summary,
-                "POST /order did not parse expected Working oids for submitted quotes; marking orders_unsynced"
+                "POST /order did not parse expected live oids (resting/working/modified/triggered) for submitted quotes; marking orders_unsynced"
             );
         }
 
@@ -537,6 +557,36 @@ impl BulkExecutor {
         let parsed: OrderResponse = serde_json::from_value(raw.clone())
             .with_context(|| format!("failed to parse OrderResponse: {}", raw))?;
         Ok((parsed, raw, rtt_ms))
+    }
+
+    /// 记录一笔已接受且仍在场上的订单。
+    /// `signed_remaining` 缺省或为 0 时，方向和数量用提交的报价（`resting` 回执只有 oid）。
+    fn note_accepted_open_order(
+        &mut self,
+        quote: &DesiredQuote,
+        oid: String,
+        signed_remaining: Option<SignedQty>,
+        live_parsed: &mut usize,
+        unexpected_or_missing_oid: &mut bool,
+    ) {
+        if oid.is_empty() {
+            *unexpected_or_missing_oid = true;
+            return;
+        }
+        let (is_buy, remaining_abs_sz) = match signed_remaining {
+            Some(sz) if sz.abs() > 1e-12 => (!sz.is_sell(), sz.abs()),
+            _ => (quote.is_buy, quote.size.abs()),
+        };
+        self.live_orders.insert(
+            oid.clone(),
+            LiveOrder {
+                oid,
+                is_buy,
+                price: quote.price,
+                remaining_abs_sz,
+            },
+        );
+        *live_parsed += 1;
     }
 
     pub fn oids_by_side(&self, is_buy: bool) -> Vec<String> {
@@ -743,5 +793,125 @@ mod tests {
         exec.apply_batch_order_response(&[], &quotes, &resp_missing_oid, &raw_missing_oid);
         assert!(exec.is_orders_unsynced());
         assert!(!exec.can_submit_new_quotes());
+        assert!(exec.live_orders.is_empty());
+    }
+
+    fn apply_ok(exec: &mut BulkExecutor, quotes: &[DesiredQuote], statuses: Value) {
+        let raw = json!({
+            "status": "ok",
+            "response": {
+                "type": "order",
+                "data": { "statuses": statuses }
+            }
+        });
+        let resp: OrderResponse = serde_json::from_value(raw.clone()).unwrap();
+        exec.apply_batch_order_response(&[], quotes, &resp, &raw);
+    }
+
+    #[test]
+    fn resting_place_ack_records_both_sides_and_stays_synced() {
+        let mut exec = test_executor(4);
+        let quotes = vec![sample_quote(true), sample_quote(false)];
+        apply_ok(
+            &mut exec,
+            &quotes,
+            json!([
+                {"resting": {"oid": "bid_oid"}},
+                {"resting": {"oid": "ask_oid"}}
+            ]),
+        );
+
+        assert!(!exec.is_orders_unsynced());
+        assert!(exec.can_submit_new_quotes());
+        assert_eq!(exec.live_orders.len(), 2);
+
+        let bid = exec.live_orders.get("bid_oid").unwrap();
+        assert!(bid.is_buy);
+        assert!((bid.price - 7350.0).abs() < 1e-9);
+        assert!((bid.remaining_abs_sz - 0.01).abs() < 1e-12);
+
+        let ask = exec.live_orders.get("ask_oid").unwrap();
+        assert!(!ask.is_buy);
+        assert!((ask.price - 7350.5).abs() < 1e-9);
+        assert!((ask.remaining_abs_sz - 0.01).abs() < 1e-12);
+
+        let mut bids = exec.oids_by_side(true);
+        let mut asks = exec.oids_by_side(false);
+        bids.sort();
+        asks.sort();
+        assert_eq!(bids, vec!["bid_oid".to_string()]);
+        assert_eq!(asks, vec!["ask_oid".to_string()]);
+    }
+
+    #[test]
+    fn resting_and_other_open_statuses_record_live_oids() {
+        let mut exec = test_executor(4);
+        let quotes = vec![
+            sample_quote(true),
+            sample_quote(false),
+            sample_quote(true),
+            sample_quote(false),
+        ];
+        apply_ok(
+            &mut exec,
+            &quotes,
+            json!([
+                {"Resting": {"oid": "rest_buy"}},
+                {"working": {"oid": "work_sell", "filledSz": -0.004, "remainingSz": -0.006, "vwap": 7350.5}},
+                {"modified": {"oid": "mod_buy", "oldSz": 0.01, "newSz": 0.02}},
+                {"triggered": {"oid": "trig_sell"}}
+            ]),
+        );
+
+        assert!(!exec.is_orders_unsynced());
+        assert_eq!(exec.live_orders.len(), 4);
+        assert!(exec.live_orders.get("rest_buy").unwrap().is_buy);
+        let work = exec.live_orders.get("work_sell").unwrap();
+        assert!(!work.is_buy);
+        assert!((work.remaining_abs_sz - 0.006).abs() < 1e-12);
+        let modified = exec.live_orders.get("mod_buy").unwrap();
+        assert!(modified.is_buy);
+        assert!((modified.remaining_abs_sz - 0.02).abs() < 1e-12);
+        let triggered = exec.live_orders.get("trig_sell").unwrap();
+        assert!(!triggered.is_buy);
+        assert!((triggered.remaining_abs_sz - 0.01).abs() < 1e-12);
+    }
+
+    #[test]
+    fn resting_without_oid_still_marks_unsynced() {
+        let mut exec = test_executor(4);
+        let quotes = vec![sample_quote(true), sample_quote(false)];
+        apply_ok(
+            &mut exec,
+            &quotes,
+            json!([
+                {"resting": {"oid": "bid_oid"}},
+                {"resting": {}}
+            ]),
+        );
+        assert!(exec.is_orders_unsynced());
+        assert!(!exec.can_submit_new_quotes());
+        assert_eq!(exec.unsynced_reason(), Some("order_response_missing_working_oid"));
+        assert!(exec.live_orders.contains_key("bid_oid"));
+        assert_eq!(exec.live_orders.len(), 1);
+    }
+
+    #[test]
+    fn rejected_crossing_beside_resting_does_not_mark_unsynced() {
+        let mut exec = test_executor(4);
+        let quotes = vec![sample_quote(true), sample_quote(false)];
+        apply_ok(
+            &mut exec,
+            &quotes,
+            json!([
+                {"resting": {"oid": "bid_oid"}},
+                {"rejectedCrossing": {"oid": "ask_crossed"}}
+            ]),
+        );
+        assert!(!exec.is_orders_unsynced());
+        assert!(exec.can_submit_new_quotes());
+        assert_eq!(exec.live_orders.len(), 1);
+        assert!(exec.live_orders.contains_key("bid_oid"));
+        assert!(exec.oids_by_side(false).is_empty());
     }
 }

@@ -1229,4 +1229,37 @@ mod tests {
         );
         assert_eq!(dec3, FlattenExitDecision::ResumeNormal);
     }
+
+    #[test]
+    fn resting_order_update_stays_in_live_orders_until_terminal() {
+        let (mut exec, _, _, _) = test_components();
+        let resting = json!({
+            "ot": "limit",
+            "status": "resting",
+            "sym": "US500-USD",
+            "oid": "rest_1",
+            "px": 7350.0,
+            "origSz": -0.01,
+            "sz": -0.01,
+            "fillSz": 0.0
+        });
+        apply_ws_order_update(&resting, "US500-USD", &mut exec);
+        let live = exec.live_orders.get("rest_1").expect("resting order kept");
+        assert!(!live.is_buy);
+        assert!((live.remaining_abs_sz - 0.01).abs() < 1e-12);
+        assert!(!exec.is_orders_unsynced());
+
+        let filled = json!({
+            "ot": "limit",
+            "status": "filled",
+            "sym": "US500-USD",
+            "oid": "rest_1",
+            "px": 7350.0,
+            "origSz": -0.01,
+            "sz": 0.0,
+            "fillSz": 0.01
+        });
+        apply_ws_order_update(&filled, "US500-USD", &mut exec);
+        assert!(!exec.live_orders.contains_key("rest_1"));
+    }
 }
