@@ -114,8 +114,9 @@ impl BulkExecutor {
         let step_size = entry
             .get("lotSize")
             .or_else(|| entry.get("stepSize"))
+            .or_else(|| entry.get("sizeIncrement"))
             .and_then(Value::as_f64)
-            .context("missing lotSize/stepSize")?;
+            .context("missing lotSize/stepSize/sizeIncrement")?;
         let min_notional = entry
             .get("minNotional")
             .and_then(Value::as_f64)
