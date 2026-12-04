@@ -32,4 +32,4 @@ cargo run --release -- --config config.toml --probe-once
 cargo run --release -- --config config.toml
 ```
 
-> 注：若 `bulk-keychain` 随小版本更新导致方法名微调，只需按 `cargo check` 提示调整 `src/execution/signer.rs`（约 30 行），其余模块无需改动。
+> 注：`bulk-keychain` 固定为 `=0.1.34`；出站按主网 v11 信封签名（`actions||nonce_le||account||domain`，限价单去掉 SDK 多写的 commission 字节），不要改回 `sign` / `sign_group`。
