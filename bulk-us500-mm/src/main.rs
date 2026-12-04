@@ -19,14 +19,14 @@ use marketdata::{
     hl_ref::{spawn_hl_ref_task, BasisTracker},
     orderbook::LocalOrderBook,
 };
-use protocol::types::{BookPayload, PublicTrade, WsFill, WsOrderUpdate};
-use risk::guard::{RiskGuard, RiskVerdict};
+use protocol::types::{BookPayload, FullAccountData, PublicTrade, WsFill, WsOrderUpdate};
+use risk::guard::{FlattenLogRecord, RiskGuard, RiskVerdict};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use strategy::quote_engine::{
-    compute_quotes, HysteresisState, InventoryState, RefBasisState, SideAction,
+    compute_quotes, HysteresisState, InventoryState, QuoteMode, RefBasisState, SideAction,
 };
 use telemetry::ledger::DualLedger;
 use tokio::signal;
@@ -96,6 +96,23 @@ fn install_panic_cancel_hook(rest_base: String, symbol: String, signer: Arc<Bulk
     }));
 }
 
+fn log_flatten_record(rec: &FlattenLogRecord, phase: &'static str) {
+    tracing::warn!(
+        phase,
+        reason = rec.reason,
+        symbol = %rec.symbol,
+        net_size = rec.net_size,
+        mid = rec.mid,
+        notional_usd = rec.notional_usd,
+        hard_cap_usd = rec.hard_cap_usd,
+        threshold_usd = rec.threshold_usd,
+        elapsed_secs = rec.elapsed_secs,
+        account_equity_usd = ?rec.account_equity_usd,
+        snapshot_margin_notional_usd = ?rec.snapshot_margin_notional_usd,
+        "inventory hard-cap reduce-only flatten active"
+    );
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -145,6 +162,7 @@ async fn main() -> Result<()> {
     let mut inv = InventoryState::default();
     let mut ref_basis = RefBasisState::default();
     let mut hyst = HysteresisState::default();
+    let mut in_flatten_mode = false;
 
     // 基准保证金快照，用于计算纯交易小时/日盈亏
     let (init_acct, _) = exec.fetch_full_account().await?;
@@ -157,13 +175,14 @@ async fn main() -> Result<()> {
     loop {
         book.clear();
         hyst = HysteresisState::default();
+        in_flatten_mode = false;
         guard.set_account_reconciled(false);
 
         let _ = exec.cancel_all_rest("pre_connect_clean").await;
         if let Ok((acct, _)) = exec.fetch_full_account().await {
             exec.reconcile_open_orders(&acct);
             latest_equity = acct.margin.total_margin;
-            sync_inventory(&cfg.exchange.symbol, &acct.positions, &mut inv);
+            sync_inventory(&cfg.exchange.symbol, &acct, &mut inv, "pre_connect_rest");
         }
 
         let ws_conn = match connect_async(&cfg.exchange.ws_url).await {
@@ -268,9 +287,72 @@ async fn main() -> Result<()> {
                     let hourly_pnl = latest_equity - hour_start_equity;
                     let daily_pnl = latest_equity - day_start_equity;
 
-                    match guard.evaluate(now, &book, &inv, &ref_basis, hourly_pnl, daily_pnl) {
+                    let mut verdict = guard.evaluate(now, &book, &inv, &ref_basis, hourly_pnl, daily_pnl);
+
+                    // 首次进入硬上限强制减仓前：先全撤开仓单，并用 REST fullAccount 核对真实净仓后再决定挂减仓单还是 HardHalt
+                    if let RiskVerdict::ReduceOnlyFlatten(reason) = verdict {
+                        if !in_flatten_mode {
+                            let local_net_before = inv.net_size;
+                            let _ = exec.cancel_all_rest("enter_inventory_hard_cap_flatten").await;
+                            hyst = HysteresisState::default();
+
+                            match exec.fetch_full_account().await {
+                                Ok((acct, _)) => {
+                                    exec.reconcile_open_orders(&acct);
+                                    latest_equity = acct.margin.total_margin;
+                                    sync_inventory(&cfg.exchange.symbol, &acct, &mut inv, "pre_flatten_reconcile");
+                                    if (local_net_before - inv.net_size).abs() > 1e-9 {
+                                        tracing::warn!(
+                                            symbol = %cfg.exchange.symbol,
+                                            local_net_before,
+                                            exchange_net_after = inv.net_size,
+                                            "reconciled inventory drift before entering flatten mode"
+                                        );
+                                    }
+                                    let refreshed_hourly_pnl = latest_equity - hour_start_equity;
+                                    let refreshed_daily_pnl = latest_equity - day_start_equity;
+                                    verdict = guard.evaluate(
+                                        now,
+                                        &book,
+                                        &inv,
+                                        &ref_basis,
+                                        refreshed_hourly_pnl,
+                                        refreshed_daily_pnl,
+                                    );
+                                }
+                                Err(e) => {
+                                    tracing::error!(
+                                        error = %e,
+                                        reason,
+                                        symbol = %cfg.exchange.symbol,
+                                        net_size = inv.net_size,
+                                        "failed to reconcile fullAccount before flatten; deferring flatten orders"
+                                    );
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+
+                    let quote_mode = match verdict {
                         RiskVerdict::CancelAllHardHalt(reason) => {
-                            tracing::error!(reason, hourly_pnl, daily_pnl, "HARD HALT triggered");
+                            let mid = book.top_of_book().map(|t| t.mid_px).unwrap_or(0.0);
+                            let notional_usd = (inv.net_size * mid).abs();
+                            tracing::error!(
+                                reason,
+                                symbol = %cfg.exchange.symbol,
+                                net_size = inv.net_size,
+                                mid,
+                                notional_usd,
+                                hard_cap_usd = cfg.inventory.hard_cap_usd,
+                                threshold_usd = guard.hard_cap_threshold_usd(),
+                                elapsed_secs = guard.flatten_elapsed_secs(now),
+                                account_equity_usd = ?inv.account_equity_usd,
+                                snapshot_margin_notional_usd = ?inv.snapshot_margin_notional_usd,
+                                hourly_pnl,
+                                daily_pnl,
+                                "HARD HALT triggered"
+                            );
                             let _ = exec.cancel_all_rest(reason).await;
                             ledger.flush_latency_quantiles();
                             return Ok(());
@@ -282,8 +364,50 @@ async fn main() -> Result<()> {
                             }
                             continue;
                         }
-                        RiskVerdict::Allow => {}
-                    }
+                        RiskVerdict::ReduceOnlyFlatten(reason) => {
+                            let Some(tob) = book.top_of_book() else { continue };
+                            if !in_flatten_mode {
+                                in_flatten_mode = true;
+                                let rec = guard.build_flatten_log(
+                                    reason,
+                                    &cfg.exchange.symbol,
+                                    &tob,
+                                    &inv,
+                                    now,
+                                );
+                                log_flatten_record(&rec, "enter");
+                                guard.mark_flatten_logged(now);
+                            } else if guard.should_log_flatten(now) {
+                                let rec = guard.build_flatten_log(
+                                    reason,
+                                    &cfg.exchange.symbol,
+                                    &tob,
+                                    &inv,
+                                    now,
+                                );
+                                log_flatten_record(&rec, "periodic");
+                                guard.mark_flatten_logged(now);
+                            }
+                            QuoteMode::ForceReduceOnly
+                        }
+                        RiskVerdict::Allow => {
+                            if in_flatten_mode {
+                                let mid = book.top_of_book().map(|t| t.mid_px).unwrap_or(0.0);
+                                tracing::info!(
+                                    symbol = %cfg.exchange.symbol,
+                                    net_size = inv.net_size,
+                                    mid,
+                                    notional_usd = (inv.net_size * mid).abs(),
+                                    hard_cap_usd = cfg.inventory.hard_cap_usd,
+                                    soft_cap_usd = cfg.inventory.hard_cap_usd * cfg.inventory.soft_cap_ratio,
+                                    "inventory recovered below soft_cap_ratio; resuming normal two-sided quoting"
+                                );
+                                in_flatten_mode = false;
+                                hyst = HysteresisState::default();
+                            }
+                            QuoteMode::Normal
+                        }
+                    };
 
                     let Some(tob) = book.top_of_book() else { continue };
                     let (decision, next_hyst) = compute_quotes(
@@ -294,9 +418,32 @@ async fn main() -> Result<()> {
                         &hyst,
                         &cfg.quote,
                         &cfg.inventory,
+                        quote_mode,
                         now_unix_ns(),
                     );
                     hyst = next_hyst;
+
+                    if decision.reason == "hard_cap_flatten_below_min_notional" {
+                        if !exec.live_orders.is_empty() {
+                            let _ = exec.cancel_all_rest("flatten_below_min_notional").await;
+                        }
+                        if guard.should_log_flatten(now) {
+                            tracing::warn!(
+                                reason = decision.reason,
+                                symbol = %cfg.exchange.symbol,
+                                net_size = inv.net_size,
+                                mid = tob.mid_px,
+                                notional_usd = (inv.net_size * tob.mid_px).abs(),
+                                min_notional_usd = rules.min_notional,
+                                hard_cap_usd = cfg.inventory.hard_cap_usd,
+                                threshold_usd = guard.hard_cap_threshold_usd(),
+                                elapsed_secs = guard.flatten_elapsed_secs(now),
+                                "remaining position below minNotional; holding flat orders pending reconciliation/timeout"
+                            );
+                            guard.mark_flatten_logged(now);
+                        }
+                        continue;
+                    }
 
                     let mut cancel_oids = Vec::new();
                     let mut new_quotes = Vec::new();
@@ -338,27 +485,66 @@ async fn main() -> Result<()> {
 
 fn sync_inventory(
     symbol: &str,
-    positions: &[protocol::types::AccountPosition],
+    acct: &FullAccountData,
     inv: &mut InventoryState,
+    source: &'static str,
 ) {
-    let pos = positions.iter().find(|p| p.symbol == symbol && !p.iso);
-    match pos {
-        Some(p) => {
-            let new_sz = p.size.raw();
-            if new_sz > 0.0 && inv.net_size <= 0.0 {
-                inv.long_held_since_ns = Some(now_unix_ns());
-            } else if new_sz <= 0.0 {
-                inv.long_held_since_ns = None;
+    let mut cross_sum = 0.0_f64;
+    let mut cross_entry_px = 0.0_f64;
+    let mut found_cross = false;
+    let mut has_other = false;
+
+    for p in &acct.positions {
+        if p.symbol == symbol && !p.iso {
+            cross_sum += p.size.raw();
+            cross_entry_px = p.price;
+            found_cross = true;
+        } else if p.size.abs() > 1e-12 {
+            has_other = true;
+            if p.symbol == symbol && p.iso {
+                tracing::warn!(
+                    source,
+                    symbol = %p.symbol,
+                    iso_size = p.size.raw(),
+                    iso_pubkey = ?p.iso_pubkey,
+                    "observed isolated position on managed symbol (engine only quotes cross)"
+                );
             }
-            inv.net_size = new_sz;
-            inv.avg_entry_px = p.price;
-        }
-        None => {
-            inv.net_size = 0.0;
-            inv.avg_entry_px = 0.0;
-            inv.long_held_since_ns = None;
         }
     }
+
+    if found_cross && cross_sum.abs() > 1e-12 {
+        if cross_sum > 0.0 && inv.net_size <= 0.0 {
+            inv.long_held_since_ns = Some(now_unix_ns());
+        } else if cross_sum <= 0.0 {
+            inv.long_held_since_ns = None;
+        }
+        inv.net_size = cross_sum;
+        inv.avg_entry_px = cross_entry_px;
+        inv.snapshot_net_size = Some(cross_sum);
+    } else {
+        inv.net_size = 0.0;
+        inv.avg_entry_px = 0.0;
+        inv.long_held_since_ns = None;
+        inv.snapshot_net_size = Some(0.0);
+    }
+
+    inv.account_equity_usd = Some(acct.margin.total_margin);
+    inv.snapshot_margin_notional_usd = Some(acct.margin.notional);
+    inv.has_other_positions = has_other;
+    inv.snapshot_synced = true;
+
+    tracing::info!(
+        source,
+        symbol,
+        net_size = inv.net_size,
+        avg_entry_px = inv.avg_entry_px,
+        total_margin = acct.margin.total_margin,
+        margin_notional = acct.margin.notional,
+        has_other_positions = has_other,
+        open_orders = acct.open_orders.len(),
+        "inventory synced from account snapshot"
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -412,20 +598,16 @@ fn handle_ws_message(
 
             // 1. accountSnapshot（与 fullAccount 字段一致，外壳可能嵌套在 accountSnapshot 下）
             if let Some(snap) = d.get("accountSnapshot") {
-                if let Ok(acct) =
-                    serde_json::from_value::<protocol::types::FullAccountData>(snap.clone())
-                {
+                if let Ok(acct) = serde_json::from_value::<FullAccountData>(snap.clone()) {
                     exec.reconcile_open_orders(&acct);
-                    sync_inventory(symbol, &acct.positions, inv);
+                    sync_inventory(symbol, &acct, inv, "ws_account_snapshot");
                     *latest_equity = acct.margin.total_margin;
                     *got_account_snapshot = true;
                 }
             } else if d.get("margin").is_some() && d.get("positions").is_some() {
-                if let Ok(acct) =
-                    serde_json::from_value::<protocol::types::FullAccountData>(d.clone())
-                {
+                if let Ok(acct) = serde_json::from_value::<FullAccountData>(d.clone()) {
                     exec.reconcile_open_orders(&acct);
-                    sync_inventory(symbol, &acct.positions, inv);
+                    sync_inventory(symbol, &acct, inv, "ws_account_snapshot");
                     *latest_equity = acct.margin.total_margin;
                     *got_account_snapshot = true;
                 }
@@ -452,20 +634,25 @@ fn handle_ws_message(
                 }
             }
 
-            // 3. fill（全称键、orderId、tradeId 幂等去重）
+            // 3. fill（全称键、orderId、tradeId 幂等去重；仅对首次成交累加库存）
             if let Some(fill_val) = d.get("fill") {
                 if let Ok(fill) = serde_json::from_value::<WsFill>(fill_val.clone()) {
                     if fill.symbol == symbol {
                         let mid = book.top_of_book().map(|t| t.mid_px).unwrap_or(fill.price);
-                        ledger.on_fill(&fill, mid, now);
-
-                        let delta = if fill.is_buy { fill.size } else { -fill.size };
-                        let prev = inv.net_size;
-                        inv.net_size += delta;
-                        if inv.net_size > 0.0 && prev <= 0.0 {
-                            inv.long_held_since_ns = Some(now_unix_ns());
-                        } else if inv.net_size <= 0.0 {
-                            inv.long_held_since_ns = None;
+                        if ledger.on_fill(&fill, mid, now) {
+                            let delta = if fill.is_buy {
+                                fill.size.abs()
+                            } else {
+                                -fill.size.abs()
+                            };
+                            let prev = inv.net_size;
+                            inv.net_size += delta;
+                            inv.snapshot_synced = false;
+                            if inv.net_size > 0.0 && prev <= 0.0 {
+                                inv.long_held_since_ns = Some(now_unix_ns());
+                            } else if inv.net_size <= 0.0 {
+                                inv.long_held_since_ns = None;
+                            }
                         }
                     }
                 }

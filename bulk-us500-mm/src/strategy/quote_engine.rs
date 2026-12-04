@@ -19,6 +19,25 @@ pub struct InventoryState {
     pub avg_entry_px: f64,
     /// 当前净多头连续持有起始时间（Unix 纳秒）；空仓或空头时为 None
     pub long_held_since_ns: Option<u64>,
+    /// 最近一次权威账户快照的账户总权益（margin.total_margin），用于合理性校验
+    pub account_equity_usd: Option<f64>,
+    /// 最近一次权威账户快照上报的账户总名义额（margin.notional），用于交叉核对
+    pub snapshot_margin_notional_usd: Option<f64>,
+    /// 最近一次权威账户快照中的本标的净仓
+    pub snapshot_net_size: Option<f64>,
+    /// 账户快照中是否存在其他标的或逐仓仓位
+    pub has_other_positions: bool,
+    /// 当前 net_size 是否刚与权威账户快照对齐（中间未叠加未对账的增量 fill）
+    pub snapshot_synced: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuoteMode {
+    /// 正常模式：受点差门控与 70% 软上限约束
+    Normal,
+    /// 硬上限强制只减仓模式：忽略加仓侧与窄点差门控，仅允许 reduce_only 减仓侧，
+    /// 报价更主动但严格 ALO / post-only（永不跨盘吃单）
+    ForceReduceOnly,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -64,41 +83,62 @@ pub fn compute_quotes(
     hyst: &HysteresisState,
     q_cfg: &QuoteConfig,
     i_cfg: &InventoryConfig,
+    mode: QuoteMode,
     now_ns: u64,
 ) -> (QuoteDecision, HysteresisState) {
     let mut next_hyst = hyst.clone();
     let net_notional = inv.net_size * tob.mid_px;
     let inv_ratio = (net_notional / i_cfg.hard_cap_usd).clamp(-1.5, 1.5);
+    let force_flatten = mode == QuoteMode::ForceReduceOnly;
 
-    // 1. 点差门控：极窄盘口时暂停开新仓，仅允许减仓侧挂单
+    // 1. 决定允许挂单的方向与 reduce_only 标记
     let spread_ok = tob.spread_bps >= q_cfg.min_spread_bps;
-    let mut allow_bid = spread_ok;
-    let mut allow_ask = spread_ok;
+    let mut allow_bid;
+    let mut allow_ask;
     let mut bid_reduce_only = false;
     let mut ask_reduce_only = false;
 
-    if !spread_ok {
-        if inv.net_size < 0.0 {
-            allow_bid = true;
-            bid_reduce_only = true;
-        } else if inv.net_size > 0.0 {
+    if force_flatten {
+        // 硬上限强制减仓：严禁加仓侧，忽略窄点差门控，只挂能减小 |net_size| 的一侧
+        if inv.net_size > 1e-12 {
+            allow_bid = false;
             allow_ask = true;
             ask_reduce_only = true;
+        } else if inv.net_size < -1e-12 {
+            allow_bid = true;
+            bid_reduce_only = true;
+            allow_ask = false;
+        } else {
+            allow_bid = false;
+            allow_ask = false;
+        }
+    } else {
+        allow_bid = spread_ok;
+        allow_ask = spread_ok;
+
+        if !spread_ok {
+            if inv.net_size < -1e-12 {
+                allow_bid = true;
+                bid_reduce_only = true;
+            } else if inv.net_size > 1e-12 {
+                allow_ask = true;
+                ask_reduce_only = true;
+            }
+        }
+
+        // 2. 70% 软上限单边保护：超限后只允许减仓侧报价
+        if inv_ratio >= i_cfg.soft_cap_ratio {
+            allow_bid = false;
+            allow_ask = true;
+            ask_reduce_only = true;
+        } else if inv_ratio <= -i_cfg.soft_cap_ratio {
+            allow_ask = false;
+            allow_bid = true;
+            bid_reduce_only = true;
         }
     }
 
-    // 2. 70% 软上限单边保护：超限后只允许减仓侧报价
-    if inv_ratio >= i_cfg.soft_cap_ratio {
-        allow_bid = false;
-        allow_ask = true;
-        ask_reduce_only = true;
-    } else if inv_ratio <= -i_cfg.soft_cap_ratio {
-        allow_ask = false;
-        allow_bid = true;
-        bid_reduce_only = true;
-    }
-
-    // 3. 库存偏斜 + 多头持仓老化衰减（防 +0.125 bps/h 资金费侵蚀）
+    // 3. 库存偏斜 + 多头持仓老化衰减（防 +0.125 bps/h 资金费侵蚀）+ 硬上限减仓主动偏斜
     let mut skew_bps = inv_ratio * i_cfg.base_skew_bps_at_full;
     if inv.net_size > 0.0 {
         if let Some(since_ns) = inv.long_held_since_ns {
@@ -111,6 +151,13 @@ pub fn compute_quotes(
             }
         }
     }
+    if force_flatten {
+        if inv.net_size > 1e-12 {
+            skew_bps += i_cfg.flatten_extra_skew_bps.max(0.0);
+        } else if inv.net_size < -1e-12 {
+            skew_bps -= i_cfg.flatten_extra_skew_bps.max(0.0);
+        }
+    }
 
     // 可选慢基差偏移（xyz 滞后于墙钟，仅作慢公允价微调）
     let basis_offset_bps = if ref_basis.healthy && q_cfg.ref_basis_skew_weight > 0.0 {
@@ -121,15 +168,32 @@ pub fn compute_quotes(
 
     // skew_bps > 0 表示净多头，需要下移买价与卖价以加速出清多头
     let total_shift_bps = -skew_bps + basis_offset_bps;
-    let raw_bid_l1 = tob.bid_px * (1.0 + (total_shift_bps - q_cfg.base_edge_offset_bps) / 10_000.0);
-    let raw_ask_l1 = tob.ask_px * (1.0 + (total_shift_bps + q_cfg.base_edge_offset_bps) / 10_000.0);
+    let bid_edge_bps = if force_flatten && bid_reduce_only {
+        0.0
+    } else {
+        q_cfg.base_edge_offset_bps
+    };
+    let ask_edge_bps = if force_flatten && ask_reduce_only {
+        0.0
+    } else {
+        q_cfg.base_edge_offset_bps
+    };
 
-    // 4. 严格 Post-Only (ALO) 贴顶限位：买价 <= ask - 1 tick，卖价 >= bid + 1 tick
+    let raw_bid_l1 = tob.bid_px * (1.0 + (total_shift_bps - bid_edge_bps) / 10_000.0);
+    let raw_ask_l1 = tob.ask_px * (1.0 + (total_shift_bps + ask_edge_bps) / 10_000.0);
+
+    // 4. 严格 Post-Only (ALO) 贴顶限位：买价严格 < ask，卖价严格 > bid（永不吃单撞盘）
     let mut bid_l1 = rules.round_bid_px(raw_bid_l1.min(tob.ask_px - rules.tick_size));
+    if bid_l1 >= tob.ask_px - 1e-12 {
+        bid_l1 = rules.round_bid_px(tob.ask_px - rules.tick_size);
+    }
     let mut ask_l1 = rules.round_ask_px(raw_ask_l1.max(tob.bid_px + rules.tick_size));
+    if ask_l1 <= tob.bid_px + 1e-12 {
+        ask_l1 = rules.round_ask_px(tob.bid_px + rules.tick_size);
+    }
 
-    // 硬校验自身双边永不交叉
-    if bid_l1 >= ask_l1 {
+    // 仅在双边同时报价时检查自身双边交叉；单边减仓已由严格贴顶限位保证不撞盘
+    if allow_bid && allow_ask && bid_l1 >= ask_l1 {
         bid_l1 = rules.round_bid_px(tob.bid_px);
         ask_l1 = rules.round_ask_px(tob.ask_px);
         if bid_l1 >= ask_l1 {
@@ -145,17 +209,26 @@ pub fn compute_quotes(
         }
     }
 
-    // 5. 计算合法单档数量（保证名义额严格 >= minNotional）
+    // 5. 计算合法单档数量（保证名义额严格 >= minNotional，且减仓数量永不超过 |net_size|）
     let target_notional = q_cfg.level_notional_usd.max(rules.min_notional * 1.08);
     let base_sz_bid = rules.round_size_up(target_notional / bid_l1);
     let base_sz_ask = rules.round_size_up(target_notional / ask_l1);
 
+    let mut reduce_below_min_notional = false;
+
     let bid_sz = if bid_reduce_only {
         let cap = rules.round_size_down(inv.net_size.abs());
-        if cap * bid_l1 < rules.min_notional {
+        if cap <= 0.0 || cap * bid_l1 < rules.min_notional {
+            reduce_below_min_notional = allow_bid;
             0.0
         } else {
-            base_sz_bid.min(cap)
+            let sz = base_sz_bid.min(cap);
+            if sz * bid_l1 < rules.min_notional {
+                reduce_below_min_notional = allow_bid;
+                0.0
+            } else {
+                sz
+            }
         }
     } else {
         base_sz_bid
@@ -163,17 +236,36 @@ pub fn compute_quotes(
 
     let ask_sz = if ask_reduce_only {
         let cap = rules.round_size_down(inv.net_size.abs());
-        if cap * ask_l1 < rules.min_notional {
+        if cap <= 0.0 || cap * ask_l1 < rules.min_notional {
+            reduce_below_min_notional = allow_ask;
             0.0
         } else {
-            base_sz_ask.min(cap)
+            let sz = base_sz_ask.min(cap);
+            if sz * ask_l1 < rules.min_notional {
+                reduce_below_min_notional = allow_ask;
+                0.0
+            } else {
+                sz
+            }
         }
     } else {
         base_sz_ask
     };
 
+    // reduce_only 单侧集中在 1 档，确保总挂单减仓量严格 <= |net_size| 且不把尺寸拆碎低于 minNotional
+    let bid_levels = if bid_reduce_only {
+        1
+    } else {
+        q_cfg.levels_per_side
+    };
+    let ask_levels = if ask_reduce_only {
+        1
+    } else {
+        q_cfg.levels_per_side
+    };
+
     // 6. 按边独立死区检查
-    let bid_action = if !allow_bid || bid_sz <= 0.0 {
+    let bid_action = if !allow_bid || bid_sz <= 0.0 || bid_l1 >= tob.ask_px - 1e-12 {
         next_hyst.last_bid_px = None;
         next_hyst.last_bid_sz = None;
         SideAction::CancelSide
@@ -194,13 +286,13 @@ pub fn compute_quotes(
             bid_l1,
             bid_sz,
             bid_reduce_only,
-            q_cfg.levels_per_side,
+            bid_levels,
             q_cfg.level_step_bps,
             rules,
         ))
     };
 
-    let ask_action = if !allow_ask || ask_sz <= 0.0 {
+    let ask_action = if !allow_ask || ask_sz <= 0.0 || ask_l1 <= tob.bid_px + 1e-12 {
         next_hyst.last_ask_px = None;
         next_hyst.last_ask_sz = None;
         SideAction::CancelSide
@@ -221,13 +313,19 @@ pub fn compute_quotes(
             ask_l1,
             ask_sz,
             ask_reduce_only,
-            q_cfg.levels_per_side,
+            ask_levels,
             q_cfg.level_step_bps,
             rules,
         ))
     };
 
-    let reason = if !spread_ok {
+    let reason = if force_flatten {
+        if reduce_below_min_notional {
+            "hard_cap_flatten_below_min_notional"
+        } else {
+            "hard_cap_force_reduce_only"
+        }
+    } else if !spread_ok {
         "spread_gate_reduce_only"
     } else if inv_ratio.abs() >= i_cfg.soft_cap_ratio {
         "soft_inventory_cap"
@@ -297,7 +395,7 @@ mod tests {
         (
             QuoteConfig {
                 min_spread_bps: 0.40,
-                levels_per_side: 1,
+                levels_per_side: 2,
                 level_notional_usd: 60.0,
                 level_step_bps: 0.35,
                 base_edge_offset_bps: 0.0,
@@ -308,8 +406,10 @@ mod tests {
             },
             InventoryConfig {
                 hard_cap_usd: 250.0,
+                hard_cap_buffer_ratio: 1.15,
                 soft_cap_ratio: 0.70,
                 base_skew_bps_at_full: 0.80,
+                flatten_extra_skew_bps: 0.30,
                 long_aging_start_secs: 900,
                 long_aging_skew_bps_per_min: 0.04,
                 long_aging_max_extra_skew_bps: 1.20,
@@ -341,6 +441,7 @@ mod tests {
             &HysteresisState::default(),
             &q_cfg,
             &i_cfg,
+            QuoteMode::Normal,
             0,
         );
         assert!(matches!(dec.bid_action, SideAction::CancelSide));
@@ -366,6 +467,7 @@ mod tests {
             &HysteresisState::default(),
             &q_cfg,
             &i_cfg,
+            QuoteMode::Normal,
             0,
         );
         assert!(matches!(d1.bid_action, SideAction::Replace(_)));
@@ -386,9 +488,167 @@ mod tests {
             &h1,
             &q_cfg,
             &i_cfg,
+            QuoteMode::Normal,
             0,
         );
         assert!(matches!(d2.bid_action, SideAction::Keep));
         assert!(matches!(d2.ask_action, SideAction::Keep));
+    }
+
+    #[test]
+    fn force_reduce_only_long_emits_only_post_only_reduce_ask() {
+        let (q_cfg, i_cfg, rules) = test_cfgs();
+        // 即使点差极窄（< 0.40 bps），强制减仓仍须挂出严格 post-only 减仓卖单
+        let tob = TopOfBook {
+            bid_px: 7350.0,
+            bid_sz: 1.0,
+            ask_px: 7350.10,
+            ask_sz: 1.0,
+            mid_px: 7350.05,
+            spread_bps: 0.136,
+        };
+        let inv = InventoryState {
+            net_size: 0.040, // ~294 USD (> 287.5 USD)
+            avg_entry_px: 7350.0,
+            ..Default::default()
+        };
+
+        let (dec, _) = compute_quotes(
+            &tob,
+            &RefBasisState::default(),
+            &inv,
+            &rules,
+            &HysteresisState::default(),
+            &q_cfg,
+            &i_cfg,
+            QuoteMode::ForceReduceOnly,
+            0,
+        );
+        assert_eq!(dec.reason, "hard_cap_force_reduce_only");
+        assert!(matches!(dec.bid_action, SideAction::CancelSide));
+        match dec.ask_action {
+            SideAction::Replace(qs) => {
+                assert_eq!(qs.len(), 1);
+                let q = qs[0];
+                assert!(!q.is_buy);
+                assert!(q.reduce_only);
+                assert!(q.price > tob.bid_px, "must remain strictly post-only (ALO)");
+                assert!(q.size <= inv.net_size.abs());
+                assert!(q.size * q.price >= rules.min_notional);
+            }
+            other => panic!("expected Replace on ask side, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn force_reduce_only_short_caps_size_to_position_and_stays_post_only() {
+        let (q_cfg, i_cfg, rules) = test_cfgs();
+        let tob = TopOfBook {
+            bid_px: 7350.0,
+            bid_sz: 1.0,
+            ask_px: 7350.60,
+            ask_sz: 1.0,
+            mid_px: 7350.30,
+            spread_bps: 0.816,
+        };
+        // 仓位 0.0075 (~55.1 USD)：>= minNotional(50)，但小于单档目标 60 USD -> 不得超过 |net_size|
+        let inv = InventoryState {
+            net_size: -0.0075,
+            avg_entry_px: 7350.0,
+            ..Default::default()
+        };
+
+        let (dec, _) = compute_quotes(
+            &tob,
+            &RefBasisState::default(),
+            &inv,
+            &rules,
+            &HysteresisState::default(),
+            &q_cfg,
+            &i_cfg,
+            QuoteMode::ForceReduceOnly,
+            0,
+        );
+        assert!(matches!(dec.ask_action, SideAction::CancelSide));
+        match dec.bid_action {
+            SideAction::Replace(qs) => {
+                assert_eq!(qs.len(), 1);
+                let q = qs[0];
+                assert!(q.is_buy);
+                assert!(q.reduce_only);
+                assert!(q.price < tob.ask_px, "must remain strictly post-only (ALO)");
+                assert!(q.size <= inv.net_size.abs() + 1e-12);
+                assert!(q.size * q.price >= rules.min_notional);
+            }
+            other => panic!("expected Replace on bid side, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn force_reduce_only_cancels_instead_of_emitting_below_min_notional() {
+        let (q_cfg, i_cfg, rules) = test_cfgs();
+        let tob = TopOfBook {
+            bid_px: 7350.0,
+            bid_sz: 1.0,
+            ask_px: 7350.60,
+            ask_sz: 1.0,
+            mid_px: 7350.30,
+            spread_bps: 0.816,
+        };
+        // 剩余仓位约 29.4 USD < minNotional (50 USD) -> 不得生成违规小单，直接撤单
+        let inv = InventoryState {
+            net_size: 0.004,
+            avg_entry_px: 7350.0,
+            ..Default::default()
+        };
+
+        let (dec, _) = compute_quotes(
+            &tob,
+            &RefBasisState::default(),
+            &inv,
+            &rules,
+            &HysteresisState::default(),
+            &q_cfg,
+            &i_cfg,
+            QuoteMode::ForceReduceOnly,
+            0,
+        );
+        assert_eq!(dec.reason, "hard_cap_flatten_below_min_notional");
+        assert!(matches!(dec.bid_action, SideAction::CancelSide));
+        assert!(matches!(dec.ask_action, SideAction::CancelSide));
+    }
+
+    #[test]
+    fn normal_mode_restores_two_sided_quotes_below_soft_cap() {
+        let (q_cfg, i_cfg, rules) = test_cfgs();
+        let tob = TopOfBook {
+            bid_px: 7350.0,
+            bid_sz: 1.0,
+            ask_px: 7350.50,
+            ask_sz: 1.0,
+            mid_px: 7350.25,
+            spread_bps: 0.68,
+        };
+        // ~147 USD -> inv_ratio ~0.59 < 0.70 -> 恢复双边正常报价
+        let inv = InventoryState {
+            net_size: 0.020,
+            avg_entry_px: 7350.0,
+            ..Default::default()
+        };
+
+        let (dec, _) = compute_quotes(
+            &tob,
+            &RefBasisState::default(),
+            &inv,
+            &rules,
+            &HysteresisState::default(),
+            &q_cfg,
+            &i_cfg,
+            QuoteMode::Normal,
+            0,
+        );
+        assert_eq!(dec.reason, "normal_two_sided");
+        assert!(matches!(dec.bid_action, SideAction::Replace(_)));
+        assert!(matches!(dec.ask_action, SideAction::Replace(_)));
     }
 }
