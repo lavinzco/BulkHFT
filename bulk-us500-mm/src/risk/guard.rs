@@ -6,13 +6,24 @@ use std::time::{Duration, Instant};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RiskVerdict {
     Allow,
-    /// 仓位超过硬上限：撤掉非减仓/开仓单并进入强制只减仓模式（严格 ALO + reduce_only），
-    /// 直到 |inv_ratio| < soft_cap_ratio 后恢复正常报价，或减仓超时升级为 CancelAllHardHalt
+    /// 仓位超过硬上限（或口径一致的超大真实仓位）：撤掉非减仓/开仓单并进入强制只减仓模式
+    /// （严格 ALO + reduce_only），直到 |inv_ratio| < soft_cap_ratio 后经 REST 对账恢复正常报价，
+    /// 或减仓超时升级为 CancelAllHardHalt
     ReduceOnlyFlatten(&'static str),
     /// 立即全撤并进入冷却/重连对账，条件恢复后可解除（仅用于未对账/WS过期/空盘交叉/波动冷却/基差异常）
     CancelAllCooldown(&'static str),
-    /// 立即全撤并锁死停机，必须人工介入重启（亏损熔断 / 减仓超时 / 库存数据明显不合理）
+    /// 立即全撤并锁死停机，必须人工介入重启（亏损熔断 / 减仓超时 / 库存数据口径不一致或非有限）
     CancelAllHardHalt(&'static str),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InventoryPlausibility {
+    Ok,
+    /// 名义额超过 equity * max_plausible_notional_to_equity_ratio，
+    /// 但与权威账户快照（net_size、margin.notional）口径一致 -> 真实超限仓位，走强制减仓，不退出
+    OversizedConsistent,
+    /// 非有限值、权益异常、或与账户快照口径显著不一致 -> 疑似解析/同步错误，立即 HardHalt
+    Implausible(&'static str),
 }
 
 /// 强制减仓/熔断日志字段快照，确保每次进入与周期打印均包含完整库存观测值
@@ -61,6 +72,11 @@ impl RiskGuard {
         self.inv_cfg.hard_cap_usd * self.inv_cfg.hard_cap_buffer_ratio
     }
 
+    pub fn is_below_soft_cap(&self, tob: &TopOfBook, inv: &InventoryState) -> bool {
+        let notional_usd = (inv.net_size * tob.mid_px).abs();
+        (notional_usd / self.inv_cfg.hard_cap_usd) < self.inv_cfg.soft_cap_ratio
+    }
+
     pub fn flatten_elapsed_secs(&self, now: Instant) -> u64 {
         self.flatten_since
             .map(|t| now.saturating_duration_since(t).as_secs())
@@ -103,50 +119,78 @@ impl RiskGuard {
         }
     }
 
-    /// 校验库存读数是否明显不合理（防解析/单位/快照口径异常导致大额反向平仓）
-    fn check_inventory_plausibility(
+    /// 区分「口径一致的真实超大仓位」与「数据不一致/非有限异常」：
+    /// - 非有限值或与快照 margin.notional / snapshot_net_size 显著矛盾 -> Implausible (HardHalt)
+    /// - 名义额 > equity * 5.0 但与快照口径一致 -> OversizedConsistent (进入 ReduceOnlyFlatten，不退出)
+    fn classify_inventory_plausibility(
         &self,
         inv: &InventoryState,
         mid_px: f64,
         notional_usd: f64,
-    ) -> Option<&'static str> {
-        if !inv.net_size.is_finite() || !mid_px.is_finite() || mid_px <= 0.0 || !notional_usd.is_finite()
+    ) -> InventoryPlausibility {
+        if !inv.net_size.is_finite()
+            || !mid_px.is_finite()
+            || mid_px <= 0.0
+            || !notional_usd.is_finite()
         {
-            return Some("inventory_implausible_non_finite");
+            return InventoryPlausibility::Implausible("inventory_implausible_non_finite");
         }
 
-        if let Some(equity) = inv.account_equity_usd {
-            if !equity.is_finite()
-                || equity <= 0.0
-                || notional_usd > equity * self.risk_cfg.max_plausible_notional_to_equity_ratio
-            {
-                return Some("inventory_implausible_vs_equity");
-            }
-        }
-
-        // 当库存刚与权威账户快照对齐时，核对仓位名义额与 margin.notional 口径一致性
+        // 1. 快照口径一致性校验
+        let mut snapshot_notional_consistent = false;
         if inv.snapshot_synced {
             if let Some(snap_sz) = inv.snapshot_net_size {
                 if !snap_sz.is_finite() || (inv.net_size - snap_sz).abs() > 1e-9 {
-                    return Some("inventory_mismatch_vs_snapshot_size");
+                    return InventoryPlausibility::Implausible("inventory_mismatch_vs_snapshot_size");
                 }
             }
             if let Some(snap_notional) = inv.snapshot_margin_notional_usd {
                 if !snap_notional.is_finite() || snap_notional < 0.0 {
-                    return Some("inventory_implausible_snapshot_notional");
+                    return InventoryPlausibility::Implausible(
+                        "inventory_implausible_snapshot_notional",
+                    );
                 }
                 // 单标的名义额不应显著超过整个账户的 margin.notional
                 if notional_usd > snap_notional * 1.50 + 10.0 {
-                    return Some("inventory_exceeds_snapshot_notional");
+                    return InventoryPlausibility::Implausible(
+                        "inventory_exceeds_snapshot_notional",
+                    );
                 }
                 // 无其他标的/逐仓仓位时，账户总名义额也不应显著偏离单标的名义额
                 if !inv.has_other_positions && snap_notional > notional_usd * 1.50 + 10.0 {
-                    return Some("inventory_mismatch_vs_snapshot_notional");
+                    return InventoryPlausibility::Implausible(
+                        "inventory_mismatch_vs_snapshot_notional",
+                    );
                 }
+                snapshot_notional_consistent = true;
+            }
+        } else if let Some(snap_notional) = inv.snapshot_margin_notional_usd {
+            if !snap_notional.is_finite() || snap_notional < 0.0 {
+                return InventoryPlausibility::Implausible(
+                    "inventory_implausible_snapshot_notional",
+                );
+            }
+            // 已进入减仓模式后的部分成交会使 snapshot_synced 暂为 false；
+            // 只要仓位在已确认的快照名义包络内（不反向暴增），仍视为口径一致的减仓过程
+            if self.flatten_since.is_some() && notional_usd <= snap_notional * 1.50 + 10.0 {
+                snapshot_notional_consistent = true;
             }
         }
 
-        None
+        // 2. 权益倍数检查（保持 5.0 门槛不放宽）
+        if let Some(equity) = inv.account_equity_usd {
+            if !equity.is_finite() || equity <= 0.0 {
+                return InventoryPlausibility::Implausible("inventory_implausible_vs_equity");
+            }
+            if notional_usd > equity * self.risk_cfg.max_plausible_notional_to_equity_ratio {
+                if snapshot_notional_consistent {
+                    return InventoryPlausibility::OversizedConsistent;
+                }
+                return InventoryPlausibility::Implausible("inventory_implausible_vs_equity");
+            }
+        }
+
+        InventoryPlausibility::Ok
     }
 
     pub fn evaluate(
@@ -191,14 +235,19 @@ impl RiskGuard {
         let notional_usd = (inv.net_size * tob.mid_px).abs();
         let threshold_usd = self.hard_cap_threshold_usd();
 
-        // 5. 库存合理性校验（优先于减仓与冷却，异常数据直接 HardHalt）
+        // 5. 库存合理性分类（数据不一致/非有限直接 HardHalt；口径一致的超大真实仓位交由第 8 步进入减仓）
+        let mut oversized_consistent = false;
         if !inv.net_size.is_finite() || notional_usd > threshold_usd || self.flatten_since.is_some()
         {
-            if let Some(bad_reason) =
-                self.check_inventory_plausibility(inv, tob.mid_px, notional_usd)
-            {
-                self.hard_halted = Some(bad_reason);
-                return RiskVerdict::CancelAllHardHalt(bad_reason);
+            match self.classify_inventory_plausibility(inv, tob.mid_px, notional_usd) {
+                InventoryPlausibility::Ok => {}
+                InventoryPlausibility::OversizedConsistent => {
+                    oversized_consistent = true;
+                }
+                InventoryPlausibility::Implausible(bad_reason) => {
+                    self.hard_halted = Some(bad_reason);
+                    return RiskVerdict::CancelAllHardHalt(bad_reason);
+                }
             }
         }
 
@@ -227,15 +276,21 @@ impl RiskGuard {
             }
         }
 
-        // 8. 库存硬上限分层状态机：超限进入强制只减仓，回到软上限以下恢复正常，超时升级 HardHalt
-        if notional_usd > threshold_usd {
+        // 8. 库存硬上限分层状态机：超限（含口径一致的超大真实仓位）进入强制只减仓，
+        // 回到软上限以下恢复正常，超时升级 HardHalt
+        if notional_usd > threshold_usd || oversized_consistent {
             let started = *self.flatten_since.get_or_insert(now);
             let timeout = Duration::from_secs(self.risk_cfg.flatten_timeout_secs);
             if now.saturating_duration_since(started) >= timeout {
                 self.hard_halted = Some("inventory_flatten_timeout");
                 return RiskVerdict::CancelAllHardHalt("inventory_flatten_timeout");
             }
-            return RiskVerdict::ReduceOnlyFlatten("inventory_hard_cap_exceeded");
+            let reason = if oversized_consistent {
+                "inventory_oversized_consistent"
+            } else {
+                "inventory_hard_cap_exceeded"
+            };
+            return RiskVerdict::ReduceOnlyFlatten(reason);
         }
 
         if self.flatten_since.is_some() {
@@ -270,6 +325,7 @@ mod tests {
             flatten_timeout_secs: 120,
             flatten_log_interval_secs: 30,
             max_plausible_notional_to_equity_ratio: 5.0,
+            max_open_orders: None,
             quote_actions_per_sec: 3.0,
             quote_burst: 10.0,
             cancel_reserve_actions_per_sec: 1.0,
@@ -386,28 +442,45 @@ mod tests {
     }
 
     #[test]
-    fn implausible_inventory_triggers_immediate_hard_halt() {
+    fn oversized_consistent_inventory_enters_reduce_only_flatten_without_hard_halt() {
         let t0 = Instant::now();
-        let mut g1 = test_guard();
-        let ob = book_at(t0, 7350.0, 7350.5);
+        let mut g = test_guard();
+        let mut ob = book_at(t0, 7354.23, 7354.73);
         let ref_basis = RefBasisState::default();
 
-        // 1. 名义额远超账户权益（权益 400 USD，名义额 7350 USD -> 18.4x > 5.0x）
-        let huge_inv = InventoryState {
-            net_size: 1.0,
-            account_equity_usd: Some(400.0),
-            snapshot_margin_notional_usd: Some(7350.0),
-            snapshot_net_size: Some(1.0),
+        // 复现 19:53:26 现场：名义约 $3283.17（约 11x 权益 > 5.0 门槛），但与 margin.notional 一致
+        let mut inv = InventoryState {
+            net_size: 0.44641714,
+            account_equity_usd: Some(299.16),
+            snapshot_margin_notional_usd: Some(3283.17),
+            snapshot_net_size: Some(0.44641714),
             snapshot_synced: true,
             ..Default::default()
         };
         assert_eq!(
-            g1.evaluate(t0, &ob, &huge_inv, &ref_basis, 0.0, 0.0),
-            RiskVerdict::CancelAllHardHalt("inventory_implausible_vs_equity")
+            g.evaluate(t0, &ob, &inv, &ref_basis, -0.525, -0.525),
+            RiskVerdict::ReduceOnlyFlatten("inventory_oversized_consistent")
         );
 
-        // 2. 与账户快照 margin.notional 严重矛盾（仓位称 294 USD，快照总名义额称 0 USD）
-        let mut g2 = test_guard();
+        // 减仓期间收到部分 reduce_only 成交（snapshot_synced 暂为 false），仍应继续减仓而非误触发 HardHalt
+        let t1 = t0 + Duration::from_secs(5);
+        ob.mark_ws_heartbeat(t1);
+        inv.net_size = 0.438;
+        inv.snapshot_synced = false;
+        assert_eq!(
+            g.evaluate(t1, &ob, &inv, &ref_basis, -0.525, -0.525),
+            RiskVerdict::ReduceOnlyFlatten("inventory_oversized_consistent")
+        );
+    }
+
+    #[test]
+    fn inconsistent_or_non_finite_inventory_triggers_immediate_hard_halt() {
+        let t0 = Instant::now();
+        let ob = book_at(t0, 7350.0, 7350.5);
+        let ref_basis = RefBasisState::default();
+
+        // 1. 与账户快照 margin.notional 严重矛盾（仓位称 294 USD，快照总名义额称 0 USD）
+        let mut g1 = test_guard();
         let mismatch_inv = InventoryState {
             net_size: 0.040,
             account_equity_usd: Some(400.0),
@@ -417,8 +490,35 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            g2.evaluate(t0, &ob, &mismatch_inv, &ref_basis, 0.0, 0.0),
+            g1.evaluate(t0, &ob, &mismatch_inv, &ref_basis, 0.0, 0.0),
             RiskVerdict::CancelAllHardHalt("inventory_exceeds_snapshot_notional")
+        );
+
+        // 2. 无快照佐证且名义额 > 5x 权益 -> 视为不可信数据，走 HardHalt
+        let mut g2 = test_guard();
+        let unverified_huge = InventoryState {
+            net_size: 1.0,
+            account_equity_usd: Some(400.0),
+            snapshot_margin_notional_usd: None,
+            snapshot_net_size: None,
+            snapshot_synced: false,
+            ..Default::default()
+        };
+        assert_eq!(
+            g2.evaluate(t0, &ob, &unverified_huge, &ref_basis, 0.0, 0.0),
+            RiskVerdict::CancelAllHardHalt("inventory_implausible_vs_equity")
+        );
+
+        // 3. 非有限净仓（NaN）-> 立即 HardHalt
+        let mut g3 = test_guard();
+        let nan_inv = InventoryState {
+            net_size: f64::NAN,
+            account_equity_usd: Some(400.0),
+            ..Default::default()
+        };
+        assert_eq!(
+            g3.evaluate(t0, &ob, &nan_inv, &ref_basis, 0.0, 0.0),
+            RiskVerdict::CancelAllHardHalt("inventory_implausible_non_finite")
         );
     }
 
