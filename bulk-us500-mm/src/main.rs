@@ -11,7 +11,7 @@ use anyhow::Result;
 use clap::Parser;
 use config::{AppConfig, Credentials};
 use execution::{
-    bulk_exec::{summarize_response_redacted, BulkExecutor, LiveOrder},
+    bulk_exec::{redact_pubkey_in_text, summarize_response_redacted, BulkExecutor, LiveOrder},
     signer::BulkSigner,
 };
 use futures_util::{SinkExt, StreamExt};
@@ -19,7 +19,10 @@ use marketdata::{
     hl_ref::{spawn_hl_ref_task, BasisTracker},
     orderbook::LocalOrderBook,
 };
-use protocol::types::{BookPayload, FullAccountData, PublicTrade, WsFill, WsOrderUpdate};
+use protocol::types::{
+    BookPayload, FullAccountData, PublicTrade, WsCancelAllRejected, WsCancelOneRejected, WsFill,
+    WsMarginUpdate, WsOrderUpdate, WsPositionUpdate,
+};
 use risk::guard::{FlattenLogRecord, RiskGuard, RiskVerdict};
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -799,20 +802,26 @@ fn apply_ws_order_update(
 ) {
     match serde_json::from_value::<WsOrderUpdate>(ou_val.clone()) {
         Ok(ou) => {
-            if ou.sym == symbol {
-                if ou.is_terminal() {
-                    exec.live_orders.remove(&ou.oid);
-                } else {
-                    exec.live_orders.insert(
-                        ou.oid.clone(),
-                        LiveOrder {
-                            oid: ou.oid,
-                            is_buy: !ou.sz.is_sell(),
-                            price: ou.px,
-                            remaining_abs_sz: ou.sz.abs(),
-                        },
-                    );
-                }
+            if ou.sym != symbol {
+                return;
+            }
+            if ou.iso.unwrap_or(false) {
+                tracing::debug!(oid = %ou.oid, "ignoring isolated WS orderUpdate");
+                return;
+            }
+            if ou.is_terminal() {
+                exec.live_orders.remove(&ou.oid);
+            } else {
+                let is_buy = ou.is_buy();
+                exec.live_orders.insert(
+                    ou.oid.clone(),
+                    LiveOrder {
+                        oid: ou.oid,
+                        is_buy,
+                        price: ou.px,
+                        remaining_abs_sz: ou.sz.abs(),
+                    },
+                );
             }
         }
         Err(e) => {
@@ -836,22 +845,32 @@ fn apply_ws_fill(
 ) {
     match serde_json::from_value::<WsFill>(fill_val.clone()) {
         Ok(fill) => {
-            if fill.symbol == symbol {
-                let mid = book.top_of_book().map(|t| t.mid_px).unwrap_or(fill.price);
-                if ledger.on_fill(&fill, mid, now) {
-                    let delta = if fill.is_buy {
-                        fill.size.abs()
-                    } else {
-                        -fill.size.abs()
-                    };
-                    let prev = inv.net_size;
-                    inv.net_size += delta;
-                    inv.snapshot_synced = false;
-                    if inv.net_size > 0.0 && prev <= 0.0 {
-                        inv.long_held_since_ns = Some(now_unix_ns());
-                    } else if inv.net_size <= 0.0 {
-                        inv.long_held_since_ns = None;
-                    }
+            if fill.symbol != symbol {
+                return;
+            }
+            if fill.iso.unwrap_or(false) {
+                tracing::warn!(
+                    trade_id = %fill.trade_id,
+                    symbol = %fill.symbol,
+                    "observed isolated WS fill on managed symbol; skipping cross inventory update"
+                );
+                return;
+            }
+            let mid = book.top_of_book().map(|t| t.mid_px).unwrap_or(fill.price);
+            if ledger.on_fill(&fill, mid, now) {
+                let delta = if fill.is_buy {
+                    fill.size.abs()
+                } else {
+                    -fill.size.abs()
+                };
+                let prev = inv.net_size;
+                let updated = prev + delta;
+                inv.net_size = if updated.abs() < 1e-12 { 0.0 } else { updated };
+                inv.snapshot_synced = false;
+                if inv.net_size > 0.0 && prev <= 0.0 {
+                    inv.long_held_since_ns = Some(now_unix_ns());
+                } else if inv.net_size <= 0.0 {
+                    inv.long_held_since_ns = None;
                 }
             }
         }
@@ -860,6 +879,221 @@ fn apply_ws_fill(
                 error = %e,
                 summary = %summarize_response_redacted(fill_val),
                 "failed to parse WS fill"
+            );
+        }
+    }
+}
+
+fn apply_ws_position_update(
+    pos_val: &Value,
+    symbol: &str,
+    inv: &mut InventoryState,
+) {
+    match serde_json::from_value::<WsPositionUpdate>(pos_val.clone()) {
+        Ok(pos) => {
+            if pos.symbol != symbol {
+                return;
+            }
+            if pos.iso {
+                tracing::warn!(
+                    symbol = %pos.symbol,
+                    iso_size = pos.size.raw(),
+                    "observed isolated WS positionUpdate on managed symbol; ignoring for cross inventory"
+                );
+                return;
+            }
+            let new_sz = if pos.size.abs() < 1e-12 {
+                0.0
+            } else {
+                pos.size.raw()
+            };
+            let prev = inv.net_size;
+            if new_sz > 0.0 && prev <= 0.0 {
+                inv.long_held_since_ns = Some(now_unix_ns());
+            } else if new_sz <= 0.0 {
+                inv.long_held_since_ns = None;
+            }
+            inv.net_size = new_sz;
+            inv.avg_entry_px = if new_sz == 0.0 { 0.0 } else { pos.price };
+            // positionUpdate 与 marginUpdate 分帧到达（间隔约数十微秒），严禁置 snapshot_synced = true
+            inv.snapshot_synced = false;
+            tracing::debug!(
+                symbol = %pos.symbol,
+                net_size = inv.net_size,
+                avg_entry_px = inv.avg_entry_px,
+                signed_notional = ?pos.notional,
+                "inventory updated from WS positionUpdate"
+            );
+        }
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                summary = %summarize_response_redacted(pos_val),
+                "failed to parse WS positionUpdate"
+            );
+        }
+    }
+}
+
+fn apply_ws_margin_update(
+    margin_val: &Value,
+    inv: &mut InventoryState,
+    latest_equity: &mut f64,
+) {
+    match serde_json::from_value::<WsMarginUpdate>(margin_val.clone()) {
+        Ok(m) => {
+            *latest_equity = m.total_margin;
+            inv.account_equity_usd = Some(m.total_margin);
+            inv.snapshot_margin_notional_usd = Some(m.notional.abs());
+            // marginUpdate 与 positionUpdate 分帧到达，严禁置 snapshot_synced = true
+            inv.snapshot_synced = false;
+            tracing::debug!(
+                total_margin = m.total_margin,
+                notional = m.notional,
+                realized_pnl = m.realized_pnl,
+                unrealized_pnl = m.unrealized_pnl,
+                "equity updated from WS marginUpdate"
+            );
+        }
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                summary = %summarize_response_redacted(margin_val),
+                "failed to parse WS marginUpdate"
+            );
+        }
+    }
+}
+
+fn apply_ws_cancel_one_rejected(
+    val: &Value,
+    symbol: &str,
+    exec: &mut BulkExecutor,
+) {
+    match serde_json::from_value::<WsCancelOneRejected>(val.clone()) {
+        Ok(rej) => {
+            if rej.iso {
+                return;
+            }
+            if let Some(sym) = &rej.symbol {
+                if sym != symbol {
+                    return;
+                }
+            }
+            let safe_reason = redact_pubkey_in_text(&rej.reason);
+            if safe_reason.to_ascii_lowercase().contains("order not found") {
+                exec.live_orders.remove(&rej.order_id);
+                tracing::debug!(
+                    order_id = %rej.order_id,
+                    reason = %safe_reason,
+                    "WS cancelOneRejected (order not found); removed from local live_orders"
+                );
+            } else {
+                exec.mark_orders_unsynced("ws_cancel_one_rejected");
+                tracing::warn!(
+                    order_id = %rej.order_id,
+                    reason = %safe_reason,
+                    "WS cancelOneRejected; marking orders_unsynced"
+                );
+            }
+        }
+        Err(e) => {
+            exec.mark_orders_unsynced("ws_cancel_one_rejected_parse_error");
+            tracing::warn!(
+                error = %e,
+                summary = %summarize_response_redacted(val),
+                "failed to parse WS cancelOneRejected; marking orders_unsynced"
+            );
+        }
+    }
+}
+
+fn apply_ws_cancel_all_rejected(val: &Value, exec: &mut BulkExecutor) {
+    match serde_json::from_value::<WsCancelAllRejected>(val.clone()) {
+        Ok(rej) => {
+            if rej.iso {
+                return;
+            }
+            let safe_reason = redact_pubkey_in_text(&rej.reason);
+            if safe_reason.to_ascii_lowercase().contains("no orders found") {
+                tracing::debug!(
+                    reason = %safe_reason,
+                    "WS cancelAllRejected (no orders found)"
+                );
+            } else {
+                exec.mark_orders_unsynced("ws_cancel_all_rejected");
+                tracing::warn!(
+                    reason = %safe_reason,
+                    "WS cancelAllRejected; marking orders_unsynced"
+                );
+            }
+        }
+        Err(e) => {
+            exec.mark_orders_unsynced("ws_cancel_all_rejected_parse_error");
+            tracing::warn!(
+                error = %e,
+                summary = %summarize_response_redacted(val),
+                "failed to parse WS cancelAllRejected; marking orders_unsynced"
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_ws_account_snapshot(
+    snap: &Value,
+    symbol: &str,
+    snapshot_jump_limit_usd: f64,
+    hard_cap_threshold_usd: f64,
+    book: &LocalOrderBook,
+    exec: &mut BulkExecutor,
+    inv: &mut InventoryState,
+    got_account_snapshot: &mut bool,
+    pending_jump_reconcile: &mut bool,
+    latest_equity: &mut f64,
+) {
+    match serde_json::from_value::<FullAccountData>(snap.clone()) {
+        Ok(acct) => {
+            let had_prior_snapshot = *got_account_snapshot;
+            let prev_net = inv.net_size;
+
+            // 只读观测 WS openOrders，绝不 clear 本地 live_orders
+            exec.observe_ws_open_orders(&acct);
+            sync_inventory(symbol, &acct, inv, "ws_account_snapshot");
+            *latest_equity = acct.margin.total_margin;
+            *got_account_snapshot = true;
+
+            // 单次快照名义额跳变检测（超过 3*level_notional*levels 或直接穿越硬上限触发线）
+            if had_prior_snapshot {
+                if let Some(tob) = book.top_of_book() {
+                    let prev_notional = (prev_net * tob.mid_px).abs();
+                    let new_notional = (inv.net_size * tob.mid_px).abs();
+                    let delta_notional = ((inv.net_size - prev_net) * tob.mid_px).abs();
+                    if delta_notional > snapshot_jump_limit_usd
+                        || (prev_notional <= hard_cap_threshold_usd
+                            && new_notional > hard_cap_threshold_usd)
+                    {
+                        tracing::warn!(
+                            symbol,
+                            prev_net_size = prev_net,
+                            new_net_size = inv.net_size,
+                            delta_notional_usd = delta_notional,
+                            new_notional_usd = new_notional,
+                            jump_limit_usd = snapshot_jump_limit_usd,
+                            threshold_usd = hard_cap_threshold_usd,
+                            "large single-snapshot notional jump detected; scheduling cancel_all + REST reconcile"
+                        );
+                        *pending_jump_reconcile = true;
+                        exec.mark_orders_unsynced("ws_snapshot_notional_jump");
+                    }
+                }
+            }
+        }
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                summary = %summarize_response_redacted(snap),
+                "failed to parse WS accountSnapshot"
             );
         }
     }
@@ -918,88 +1152,126 @@ fn handle_ws_message(
             let Some(d) = data else { return };
             let mut handled = false;
 
-            // 1. accountSnapshot（拆开仓位同步与活单缓存：严禁在此调用 reconcile_open_orders！）
-            let snap_opt = d
-                .get("accountSnapshot")
-                .or_else(|| (d.get("margin").is_some() && d.get("positions").is_some()).then_some(d));
-
-            if let Some(snap) = snap_opt {
-                handled = true;
-                match serde_json::from_value::<FullAccountData>(snap.clone()) {
-                    Ok(acct) => {
-                        let had_prior_snapshot = *got_account_snapshot;
-                        let prev_net = inv.net_size;
-
-                        // 只读观测 WS openOrders，绝不 clear 本地 live_orders
-                        exec.observe_ws_open_orders(&acct);
-                        sync_inventory(symbol, &acct, inv, "ws_account_snapshot");
-                        *latest_equity = acct.margin.total_margin;
-                        *got_account_snapshot = true;
-
-                        // 单次快照名义额跳变检测（超过 3*level_notional*levels 或直接穿越硬上限触发线）
-                        if had_prior_snapshot {
-                            if let Some(tob) = book.top_of_book() {
-                                let prev_notional = (prev_net * tob.mid_px).abs();
-                                let new_notional = (inv.net_size * tob.mid_px).abs();
-                                let delta_notional = ((inv.net_size - prev_net) * tob.mid_px).abs();
-                                if delta_notional > snapshot_jump_limit_usd
-                                    || (prev_notional <= hard_cap_threshold_usd
-                                        && new_notional > hard_cap_threshold_usd)
-                                {
-                                    tracing::warn!(
-                                        symbol,
-                                        prev_net_size = prev_net,
-                                        new_net_size = inv.net_size,
-                                        delta_notional_usd = delta_notional,
-                                        new_notional_usd = new_notional,
-                                        jump_limit_usd = snapshot_jump_limit_usd,
-                                        threshold_usd = hard_cap_threshold_usd,
-                                        "large single-snapshot notional jump detected; scheduling cancel_all + REST reconcile"
-                                    );
-                                    *pending_jump_reconcile = true;
-                                    exec.mark_orders_unsynced("ws_snapshot_notional_jump");
-                                }
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        tracing::warn!(
-                            error = %e,
-                            summary = %summarize_response_redacted(snap),
-                            "failed to parse WS accountSnapshot"
+            // 优先按实盘扁平内标 `data.type` 分流（向下兼容旧外标嵌套格式）
+            if let Some(inner_ty) = d.get("type").and_then(Value::as_str) {
+                match inner_ty {
+                    "accountSnapshot" => {
+                        handled = true;
+                        let snap = d.get("accountSnapshot").unwrap_or(d);
+                        apply_ws_account_snapshot(
+                            snap,
+                            symbol,
+                            snapshot_jump_limit_usd,
+                            hard_cap_threshold_usd,
+                            book,
+                            exec,
+                            inv,
+                            got_account_snapshot,
+                            pending_jump_reconcile,
+                            latest_equity,
                         );
                     }
+                    "orderUpdate" => {
+                        handled = true;
+                        apply_ws_order_update(d, symbol, exec);
+                    }
+                    "fill" => {
+                        handled = true;
+                        apply_ws_fill(d, symbol, now, book, inv, ledger);
+                    }
+                    "positionUpdate" => {
+                        handled = true;
+                        apply_ws_position_update(d, symbol, inv);
+                    }
+                    "marginUpdate" => {
+                        handled = true;
+                        apply_ws_margin_update(d, inv, latest_equity);
+                    }
+                    "lockedAmountsUpdate" => {
+                        handled = true;
+                        tracing::trace!("ignored WS lockedAmountsUpdate");
+                    }
+                    "cancelOneRejected" => {
+                        handled = true;
+                        apply_ws_cancel_one_rejected(d, symbol, exec);
+                    }
+                    "cancelAllRejected" => {
+                        handled = true;
+                        apply_ws_cancel_all_rejected(d, exec);
+                    }
+                    _ => {}
                 }
             }
 
-            // 2. orderUpdate（单条或数组，解析失败必打 warn 并标 unsynced，禁止静默丢弃）
-            if let Some(ou_val) = d.get("orderUpdate") {
-                handled = true;
-                apply_ws_order_update(ou_val, symbol, exec);
-            }
-            if let Some(arr) = d.get("orderUpdates").and_then(Value::as_array) {
-                handled = true;
-                for item in arr {
-                    apply_ws_order_update(item, symbol, exec);
+            if !handled {
+                // 向下兼容：外标嵌套或无 type 键的 accountSnapshot（严禁在此调用 reconcile_open_orders）
+                let snap_opt = d.get("accountSnapshot").or_else(|| {
+                    (d.get("margin").is_some() && d.get("positions").is_some()).then_some(d)
+                });
+                if let Some(snap) = snap_opt {
+                    handled = true;
+                    apply_ws_account_snapshot(
+                        snap,
+                        symbol,
+                        snapshot_jump_limit_usd,
+                        hard_cap_threshold_usd,
+                        book,
+                        exec,
+                        inv,
+                        got_account_snapshot,
+                        pending_jump_reconcile,
+                        latest_equity,
+                    );
                 }
-            }
 
-            // 3. fill（单条或数组，解析失败必打 warn，禁止静默丢弃）
-            if let Some(fill_val) = d.get("fill") {
-                handled = true;
-                apply_ws_fill(fill_val, symbol, now, book, inv, ledger);
-            }
-            if let Some(arr) = d.get("fills").and_then(Value::as_array) {
-                handled = true;
-                for item in arr {
-                    apply_ws_fill(item, symbol, now, book, inv, ledger);
+                if let Some(ou_val) = d.get("orderUpdate") {
+                    handled = true;
+                    apply_ws_order_update(ou_val, symbol, exec);
+                }
+                if let Some(arr) = d.get("orderUpdates").and_then(Value::as_array) {
+                    handled = true;
+                    for item in arr {
+                        apply_ws_order_update(item, symbol, exec);
+                    }
+                }
+
+                if let Some(fill_val) = d.get("fill") {
+                    handled = true;
+                    apply_ws_fill(fill_val, symbol, now, book, inv, ledger);
+                }
+                if let Some(arr) = d.get("fills").and_then(Value::as_array) {
+                    handled = true;
+                    for item in arr {
+                        apply_ws_fill(item, symbol, now, book, inv, ledger);
+                    }
+                }
+
+                if let Some(pos_val) = d.get("positionUpdate") {
+                    handled = true;
+                    apply_ws_position_update(pos_val, symbol, inv);
+                }
+                if let Some(m_val) = d.get("marginUpdate") {
+                    handled = true;
+                    apply_ws_margin_update(m_val, inv, latest_equity);
+                }
+                if d.get("lockedAmountsUpdate").is_some() {
+                    handled = true;
+                    tracing::trace!("ignored WS lockedAmountsUpdate");
+                }
+                if let Some(c1_val) = d.get("cancelOneRejected") {
+                    handled = true;
+                    apply_ws_cancel_one_rejected(c1_val, symbol, exec);
+                }
+                if let Some(ca_val) = d.get("cancelAllRejected") {
+                    handled = true;
+                    apply_ws_cancel_all_rejected(ca_val, exec);
                 }
             }
 
             if !handled {
                 tracing::warn!(
                     summary = %summarize_response_redacted(d),
-                    "unhandled WS account payload (neither snapshot, orderUpdate nor fill)"
+                    "unhandled WS account payload"
                 );
             }
         }
@@ -1231,35 +1503,208 @@ mod tests {
     }
 
     #[test]
-    fn resting_order_update_stays_in_live_orders_until_terminal() {
-        let (mut exec, _, _, _) = test_components();
-        let resting = json!({
-            "ot": "limit",
-            "status": "resting",
-            "sym": "US500-USD",
-            "oid": "rest_1",
-            "px": 7350.0,
-            "origSz": -0.01,
-            "sz": -0.01,
-            "fillSz": 0.0
+    fn ws_account_inner_tag_routes_all_seven_mainnet_payloads() {
+        let (mut exec, _guard, mut book, now) = test_components();
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "bulk_us500_ws_test_{}",
+            now_unix_ns()
+        ));
+        let mut ledger = DualLedger::new(tmp_dir.to_str().unwrap(), 0.5).unwrap();
+        let mut inv = InventoryState::default();
+        let mut got_snap = false;
+        let mut pending_jump = false;
+        let mut latest_equity = 0.0;
+
+        let mut dispatch = |data: Value| {
+            let envelope = json!({
+                "type": "account",
+                "topic": "account.<REDACTED>",
+                "data": data
+            });
+            handle_ws_message(
+                &envelope,
+                "US500-USD",
+                now,
+                180.0,
+                287.5,
+                &mut book,
+                &mut exec,
+                &mut inv,
+                &mut ledger,
+                &mut got_snap,
+                &mut pending_jump,
+                &mut latest_equity,
+            );
+        };
+
+        // 1. marginUpdate + lockedAmountsUpdate + positionUpdate（2026-12-04 L8/L9/L10 脱敏样本）
+        dispatch(json!({
+            "availableMargin": 299.37254703123676, "bufferedMargin": 0.8680171172014018,
+            "executionImpact": -0.027735, "fees": -0.783347, "funding": -0.041034457,
+            "marginBufferRate": 0.05, "marginUsed": 0.8266829687632398,
+            "notional": 20.667074219080995, "realizedPnl": 0.363286,
+            "totalMargin": 300.19923, "transferableBalance": 299.29350888279856,
+            "type": "marginUpdate", "unrealizedPnl": -0.009969
+        }));
+        assert!((latest_equity - 300.19923).abs() < 1e-9);
+        assert!(!inv.snapshot_synced, "marginUpdate must not mark atomic snapshot_synced");
+
+        dispatch(json!({"lockedAmounts": [], "type": "lockedAmountsUpdate"}));
+
+        dispatch(json!({
+            "fairPrice": 7365.0833704, "fees": 0.0, "funding": 0.0, "impact": 13.4199,
+            "iso": false, "lambda": 0.04, "leverage": 25.0, "liquidationPrice": 114047.8678982891,
+            "maintenanceMargin": 0.8266829687632398, "notional": -20.66716044567944,
+            "price": 7361.52492005, "realizedPnl": -0.00024719, "reserve": [65.0, 0.25],
+            "riskAllocation": 300.19923, "size": -0.0028061, "symbol": "US500-USD",
+            "type": "positionUpdate", "unrealizedPnl": -0.009985367527133528,
+            "worstCaseMaintenanceMargin": 0.8266864178271776
+        }));
+        assert!((inv.net_size - (-0.0028061)).abs() < 1e-12);
+        assert!((inv.avg_entry_px - 7361.52492005).abs() < 1e-9);
+        assert!(!inv.snapshot_synced, "positionUpdate must not mark atomic snapshot_synced");
+
+        // 2. orderUpdate: resting 写入 live_orders，working 更新剩余量，filled / partiallyFilled / cancelled / rejectedCrossing 移除
+        dispatch(json!({
+            "fillSz": 0.0, "iso": false, "mk": true,
+            "oid": "Aih3SxMQycVaToa1yWHKKmQrjBqCXYKVBxVHESKniDAX",
+            "origSz": 0.00815005, "ot": "limit", "px": 7361.921, "r": false,
+            "status": "resting", "sym": "US500-USD", "sz": 0.00815005,
+            "tif": "postOnly", "trigger": null, "ts": 1796389100000000000_u64,
+            "type": "orderUpdate", "vwap": 0.0
+        }));
+        dispatch(json!({
+            "fillSz": 0.0, "iso": false, "mk": true,
+            "oid": "EEteX2estRZWHcpimmbNaJuuac1Z6E2iZNUYrFR15Qtf",
+            "origSz": -0.00814955, "ot": "limit", "px": 7362.371, "r": false,
+            "status": "resting", "sym": "US500-USD", "sz": -0.00814955,
+            "tif": "postOnly", "trigger": null, "ts": 1796389100000000000_u64,
+            "type": "orderUpdate", "vwap": 0.0
+        }));
+        assert_eq!(exec.live_orders.len(), 2);
+
+        // 3. fill（reasonCode: 0）实时更新净仓并记录去重账本，重复推送不重复累加
+        let buy_fill = json!({
+            "counterpartyHint": "<REDACTED>", "fee": 0.0, "isBuy": true, "iso": false,
+            "maker": true, "orderId": "Aih3SxMQycVaToa1yWHKKmQrjBqCXYKVBxVHESKniDAX",
+            "price": 7361.921, "reasonCode": 0, "size": 0.00815005, "symbol": "US500-USD",
+            "timestamp": 1796389105048040133_u64, "tradeId": "1017846864:5", "type": "fill"
         });
-        apply_ws_order_update(&resting, "US500-USD", &mut exec);
-        let live = exec.live_orders.get("rest_1").expect("resting order kept");
-        assert!(!live.is_buy);
-        assert!((live.remaining_abs_sz - 0.01).abs() < 1e-12);
+        dispatch(buy_fill.clone());
+        let expected_after_buy = -0.0028061 + 0.00815005;
+        assert!((inv.net_size - expected_after_buy).abs() < 1e-12);
+        // 幂等去重：同 tradeId 再推一次不得重复加仓
+        dispatch(buy_fill);
+        assert!((inv.net_size - expected_after_buy).abs() < 1e-12);
+
+        // 4. orderUpdate:filled 移除 Aih3
+        dispatch(json!({
+            "fillSz": 0.00815005, "iso": false, "mk": true,
+            "oid": "Aih3SxMQycVaToa1yWHKKmQrjBqCXYKVBxVHESKniDAX",
+            "origSz": 0.00815005, "ot": "limit", "px": 7361.921, "r": false,
+            "status": "filled", "sym": "US500-USD", "sz": 0.0,
+            "tif": "postOnly", "trigger": null, "ts": 1796389105048040133_u64,
+            "type": "orderUpdate", "vwap": 7361.921
+        }));
+        assert_eq!(exec.live_orders.len(), 1);
+        assert!(!exec.live_orders.contains_key("Aih3SxMQycVaToa1yWHKKmQrjBqCXYKVBxVHESKniDAX"));
+
+        // 5. cancelOneRejected (order not found) 移除残余 EEte 且不标 unsynced
+        dispatch(json!({
+            "iso": false,
+            "orderId": "EEteX2estRZWHcpimmbNaJuuac1Z6E2iZNUYrFR15Qtf",
+            "reason": "order not found: EEteX2estRZWHcpimmbNaJuuac1Z6E2iZNUYrFR15Qtf",
+            "symbol": "US500-USD",
+            "timestamp": 1796389105384246428_u64,
+            "type": "cancelOneRejected"
+        }));
+        assert!(exec.live_orders.is_empty());
         assert!(!exec.is_orders_unsynced());
 
-        let filled = json!({
-            "ot": "limit",
-            "status": "filled",
-            "sym": "US500-USD",
-            "oid": "rest_1",
-            "px": 7350.0,
-            "origSz": -0.01,
-            "sz": 0.0,
-            "fillSz": 0.01
+        // 6. cancelAllRejected (no orders found) 不标 unsynced
+        dispatch(json!({
+            "iso": false,
+            "reason": "no orders found for symbols: [\"US500-USD\"], for pubkey: <REDACTED>",
+            "timestamp": 1796391054136514583_u64,
+            "type": "cancelAllRejected"
+        }));
+        assert!(!exec.is_orders_unsynced());
+
+        // 7. orderUpdate:working 极小残量仍保留在 live_orders，随后 partiallyFilled 移除
+        dispatch(json!({
+            "fillSz": 0.00814675, "iso": false, "mk": true,
+            "oid": "3UyFm8NMKRSefobadk3NSZsD3KZ9CP8YMryGuNg44vsE",
+            "origSz": -0.00814676, "ot": "limit", "px": 7354.923, "r": true,
+            "status": "working", "sym": "US500-USD", "sz": -9.999999999940612e-9,
+            "tif": "postOnly", "trigger": null, "ts": 1796390907128057194_u64,
+            "type": "orderUpdate", "vwap": 7354.923
+        }));
+        assert!(exec.live_orders.contains_key("3UyFm8NMKRSefobadk3NSZsD3KZ9CP8YMryGuNg44vsE"));
+
+        dispatch(json!({
+            "fillSz": 0.00814676, "iso": false, "mk": true,
+            "oid": "3UyFm8NMKRSefobadk3NSZsD3KZ9CP8YMryGuNg44vsE",
+            "origSz": -0.00814676, "ot": "limit", "px": 7354.923, "r": true,
+            "status": "partiallyFilled", "sym": "US500-USD", "sz": -1e-9,
+            "tif": "postOnly", "trigger": null, "ts": 1796390907200000000_u64,
+            "type": "orderUpdate", "vwap": 7354.923
+        }));
+        assert!(!exec.live_orders.contains_key("3UyFm8NMKRSefobadk3NSZsD3KZ9CP8YMryGuNg44vsE"));
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn ws_account_snapshot_never_clears_live_orders_on_empty_or_fewer_orders() {
+        let (mut exec, _guard, mut book, now) = test_components();
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "bulk_us500_ws_snap_test_{}",
+            now_unix_ns()
+        ));
+        let mut ledger = DualLedger::new(tmp_dir.to_str().unwrap(), 0.5).unwrap();
+        let mut inv = InventoryState::default();
+        let mut got_snap = false;
+        let mut pending_jump = false;
+        let mut latest_equity = 300.0;
+
+        // 先通过 REST 写入 2 个活单
+        exec.reconcile_open_orders(&mk_rest_acct(0.0, 0.0, 2));
+        assert_eq!(exec.live_orders.len(), 2);
+
+        // 收到扁平内标 type="accountSnapshot" 但 openOrders 为空 -> 绝不 clear 本地活单，只标 unsynced
+        let snap_env = json!({
+            "type": "account",
+            "data": {
+                "type": "accountSnapshot",
+                "margin": {
+                    "totalMargin": 300.0,
+                    "availableMargin": 300.0,
+                    "transferableBalance": 300.0,
+                    "marginUsed": 0.0,
+                    "notional": 0.0
+                },
+                "positions": [],
+                "openOrders": []
+            }
         });
-        apply_ws_order_update(&filled, "US500-USD", &mut exec);
-        assert!(!exec.live_orders.contains_key("rest_1"));
+        handle_ws_message(
+            &snap_env,
+            "US500-USD",
+            now,
+            180.0,
+            287.5,
+            &mut book,
+            &mut exec,
+            &mut inv,
+            &mut ledger,
+            &mut got_snap,
+            &mut pending_jump,
+            &mut latest_equity,
+        );
+        assert!(got_snap);
+        assert_eq!(exec.live_orders.len(), 2);
+        assert!(exec.is_orders_unsynced());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }
