@@ -1,0 +1,64 @@
+[exchange]
+symbol = "US500-USD"
+rest_base_url = "https://mainnet-api1.bulk.trade/api/v1"
+ws_url = "wss://mainnet-ws1.bulk.trade"
+# 是否挂载只读 Hyperliquid HIP-3 xyz:SP500 作为慢基差与熔断参考（绝不作毫秒级快撤单源）
+enable_hl_ref = true
+hl_ws_url = "wss://api.hyperliquid.xyz/ws"
+hl_ref_coin = "xyz:SP500"
+
+[quote]
+# BULK 盘口点差低于此阈值时暂停新建仓报价，仅允许 reduce_only 减仓
+min_spread_bps = 0.40
+# 每侧挂单档位数（沙盒建议 1 或 2）
+levels_per_side = 1
+# 单档名义额（略高于 minNotional=$50 防精度截断拒单）
+level_notional_usd = 60.0
+# 第二档相对第一档的额外偏移（bps）
+level_step_bps = 0.35
+# 相对盘口顶档的内缩/外退偏移（bps，0.0 = 挂在 BBO 顶档）
+base_edge_offset_bps = 0.0
+# 价格死区（bps）：新目标价与当前活单价差小于此值时不改单，保护 5 actions/s 限频
+price_hysteresis_bps = 0.15
+# 数量死区比例（15% 以内不重挂）
+size_hysteresis_ratio = 0.15
+# 沙盒默认严格 ALO（撞盘即拒）；开启 ALO_SLIDE 时强制以回报价回写本地状态
+allow_alo_slide = false
+# 慢基差公允价偏移权重（0.0 = 纯作熔断不偏移，初期建议 0.0~0.25）
+ref_basis_skew_weight = 0.0
+
+[inventory]
+# 单币最大净库存硬上限（USD，约 0.6x~0.8x 沙盒本金）
+hard_cap_usd = 250.0
+# 软上限比例（超过 70% 即暂停加仓侧，只挂减仓侧）
+soft_cap_ratio = 0.70
+# 基础库存偏斜系数（满仓时移动 reservation price 的 bps）
+base_skew_bps_at_full = 0.80
+# 多头持仓老化阈值（秒）：因 BULK 多头每小时付 +0.125 bps 资金费，超时加速出清
+long_aging_start_secs = 900
+# 超过老化阈值后，每分钟额外施加的卖侧偏斜（bps/min）
+long_aging_skew_bps_per_min = 0.04
+long_aging_max_extra_skew_bps = 1.20
+
+[risk]
+hourly_loss_limit_usd = 10.0
+daily_loss_limit_usd = 20.0
+# BULK WS 本地收包超时（严禁用 l2Snapshot 的 recv - ex 判断）
+ws_stale_timeout_ms = 1500
+# 1 秒短时价格跳动熔断阈值（bps）与冷却时间（秒）
+vol_jump_window_ms = 1000
+vol_jump_halt_bps = 5.0
+vol_jump_cooldown_secs = 15
+# 外部慢参考 60s EMA 基差残差熔断阈值（bps）
+ref_basis_ema_secs = 60.0
+ref_basis_dev_halt_bps = 5.0
+# 双轨令牌桶（总写预算严格 <= 4.0 actions/s，预留 1.0/s 专供风控撤单）
+quote_actions_per_sec = 3.0
+quote_burst = 10.0
+cancel_reserve_actions_per_sec = 1.0
+cancel_reserve_burst = 16.0
+
+[telemetry]
+ledger_dir = "logs"
+# 独立激励账本参数（仅作分开记录，绝不混入纯交易 PnL）
+est_maker_rebate_bps = 0.5
