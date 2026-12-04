@@ -32,7 +32,8 @@ impl BulkSigner {
         allow_alo_slide: bool,
     ) -> Result<Value> {
         use bulk_keychain::{
-            Cancel, Keypair, Order, OrderItem, Pubkey, SignatureDomain, Signer, TimeInForce,
+            Action, Cancel, Hash, Keypair, Order, OrderItem, Pubkey, SignatureDomain, Signer,
+            TimeInForce,
         };
 
         let keypair = Keypair::from_base58(&self.signer_secret_b58)?;
@@ -41,38 +42,49 @@ impl BulkSigner {
 
         let mut items: Vec<OrderItem> = Vec::with_capacity(cancel_oids.len() + quotes.len());
 
-        // 1. 撤单排在最前
+        // 1. 撤单排在最前。已发布 SDK 的 Cancel::new 接收 Hash，而不是 oid 字符串。
         for oid in cancel_oids {
-            items.push(Cancel::new(symbol, oid).into());
+            items.push(Cancel::new(symbol, Hash::from_base58(oid)?).into());
         }
 
-        // 2. ALO 限价单紧随其后（显式 i = false 全仓，参与规范二进制签名）
+        // 2. ALO 限价单紧随其后。reduce_only() 无参且只会置 true；
+        // isolated() 同样只会置 true，默认已是全仓 iso=false，故不调用。
         let tif = if allow_alo_slide {
             TimeInForce::AloSlide
         } else {
             TimeInForce::Alo
         };
         for q in quotes {
-            let order = Order::limit(symbol, q.is_buy, q.price, q.size, tif)
-                .reduce_only(q.reduce_only)
-                .isolated(false);
+            let mut order = Order::limit(symbol, q.is_buy, q.price, q.size, tif);
+            if q.reduce_only {
+                order = order.reduce_only();
+            }
             items.push(order.into());
         }
 
-        let signed_tx = signer.sign_group_for_account(items, account, None)?;
+        // 已发布 SDK 没有 sign_group_for_account。sign_group 会把 account 写成 signer 公钥，
+        // 因此显式调用 sign_action，仍由主账户公钥签名。
+        // 主网 v11 布局（去掉 version 前缀与 commission Option::None）不在本次改动内。
+        let nonce = bulk_keychain::nonce::current_timestamp_nanos();
+        let action = Action::Order { orders: items };
+        let signed_tx = signer.sign_action(&action, nonce, &account)?;
         Ok(serde_json::to_value(signed_tx)?)
     }
 
     /// 紧急全撤（cxa），供风控熔断、WS 断流、SIGINT/SIGTERM 与 panic hook 调用
     pub fn sign_cancel_all(&self, symbol: &str) -> Result<Value> {
-        use bulk_keychain::{CancelAll, Keypair, OrderItem, Pubkey, SignatureDomain, Signer};
+        use bulk_keychain::{
+            Action, CancelAll, Keypair, OrderItem, Pubkey, SignatureDomain, Signer,
+        };
 
         let keypair = Keypair::from_base58(&self.signer_secret_b58)?;
         let account = Pubkey::from_base58(&self.account_pubkey)?;
         let mut signer = Signer::new(keypair, SignatureDomain::Mainnet);
 
-        let item: OrderItem = CancelAll::new(vec![symbol.to_string()]).into();
-        let signed_tx = signer.sign_for_account(item, account, None)?;
+        let item: OrderItem = CancelAll::for_symbols(vec![symbol.to_string()]).into();
+        let nonce = bulk_keychain::nonce::current_timestamp_nanos();
+        let action = Action::Order { orders: vec![item] };
+        let signed_tx = signer.sign_action(&action, nonce, &account)?;
         Ok(serde_json::to_value(signed_tx)?)
     }
 }

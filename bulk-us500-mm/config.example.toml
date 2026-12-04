@@ -30,10 +30,14 @@ ref_basis_skew_weight = 0.0
 [inventory]
 # 单币最大净库存硬上限（USD，约 0.6x~0.8x 沙盒本金）
 hard_cap_usd = 250.0
+# 硬上限触发缓冲系数（保持 1.15 -> 触发线约 287.5 USD）
+hard_cap_buffer_ratio = 1.15
 # 软上限比例（超过 70% 即暂停加仓侧，只挂减仓侧）
 soft_cap_ratio = 0.70
 # 基础库存偏斜系数（满仓时移动 reservation price 的 bps）
 base_skew_bps_at_full = 0.80
+# 硬上限强制减仓模式下额外主动偏斜（bps，仍严格 ALO post-only，绝不撞盘吃单）
+flatten_extra_skew_bps = 0.30
 # 多头持仓老化阈值（秒）：因 BULK 多头每小时付 +0.125 bps 资金费，超时加速出清
 long_aging_start_secs = 900
 # 超过老化阈值后，每分钟额外施加的卖侧偏斜（bps/min）
@@ -52,6 +56,12 @@ vol_jump_cooldown_secs = 15
 # 外部慢参考 60s EMA 基差残差熔断阈值（bps）
 ref_basis_ema_secs = 60.0
 ref_basis_dev_halt_bps = 5.0
+# 硬上限强制减仓超时（秒）：超时仍高于硬上限阈值则升级为 CancelAllHardHalt
+flatten_timeout_secs = 120
+# 强制减仓模式周期性状态日志间隔（秒）
+flatten_log_interval_secs = 30
+# 库存合理性校验：名义额超过账户权益的该倍数直接 HardHalt，防止解析错误反向大额平仓
+max_plausible_notional_to_equity_ratio = 5.0
 # 双轨令牌桶（总写预算严格 <= 4.0 actions/s，预留 1.0/s 专供风控撤单）
 quote_actions_per_sec = 3.0
 quote_burst = 10.0

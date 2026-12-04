@@ -88,10 +88,11 @@ impl DualLedger {
         }
     }
 
-    /// 幂等记录成交（以 tradeId = slot:seq 去重）并排期 1s / 5s / 30s Markout 采样
-    pub fn on_fill(&mut self, fill: &WsFill, current_mid: f64, now: Instant) {
+    /// 幂等记录成交（以 tradeId = slot:seq 去重）并排期 1s / 5s / 30s Markout 采样。
+    /// 返回 true 表示首次收到该成交，false 表示重复推送（调用方不得重复累加库存）。
+    pub fn on_fill(&mut self, fill: &WsFill, current_mid: f64, now: Instant) -> bool {
         if !self.seen_trade_ids.insert(fill.trade_id.clone()) {
-            return;
+            return false;
         }
 
         let dir = if fill.is_buy { 1.0 } else { -1.0 };
@@ -134,6 +135,7 @@ impl DualLedger {
                 due_at: now + Duration::from_secs(h),
             });
         }
+        true
     }
 
     pub fn poll_markouts(&mut self, now: Instant, current_mid: f64) {

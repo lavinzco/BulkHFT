@@ -2,6 +2,26 @@ use anyhow::{Context, Result};
 use serde::Deserialize;
 use std::path::Path;
 
+fn default_hard_cap_buffer_ratio() -> f64 {
+    1.15
+}
+
+fn default_flatten_extra_skew_bps() -> f64 {
+    0.30
+}
+
+fn default_flatten_timeout_secs() -> u64 {
+    120
+}
+
+fn default_flatten_log_interval_secs() -> u64 {
+    30
+}
+
+fn default_max_plausible_notional_to_equity_ratio() -> f64 {
+    5.0
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct AppConfig {
     pub exchange: ExchangeConfig,
@@ -37,8 +57,12 @@ pub struct QuoteConfig {
 #[derive(Debug, Clone, Deserialize)]
 pub struct InventoryConfig {
     pub hard_cap_usd: f64,
+    #[serde(default = "default_hard_cap_buffer_ratio")]
+    pub hard_cap_buffer_ratio: f64,
     pub soft_cap_ratio: f64,
     pub base_skew_bps_at_full: f64,
+    #[serde(default = "default_flatten_extra_skew_bps")]
+    pub flatten_extra_skew_bps: f64,
     pub long_aging_start_secs: u64,
     pub long_aging_skew_bps_per_min: f64,
     pub long_aging_max_extra_skew_bps: f64,
@@ -54,6 +78,12 @@ pub struct RiskConfig {
     pub vol_jump_cooldown_secs: u64,
     pub ref_basis_ema_secs: f64,
     pub ref_basis_dev_halt_bps: f64,
+    #[serde(default = "default_flatten_timeout_secs")]
+    pub flatten_timeout_secs: u64,
+    #[serde(default = "default_flatten_log_interval_secs")]
+    pub flatten_log_interval_secs: u64,
+    #[serde(default = "default_max_plausible_notional_to_equity_ratio")]
+    pub max_plausible_notional_to_equity_ratio: f64,
     pub quote_actions_per_sec: f64,
     pub quote_burst: f64,
     pub cancel_reserve_actions_per_sec: f64,
@@ -96,6 +126,22 @@ impl AppConfig {
         anyhow::ensure!(
             cfg.quote.levels_per_side >= 1 && cfg.quote.levels_per_side <= 2,
             "levels_per_side must be 1 or 2 for sandbox"
+        );
+        anyhow::ensure!(
+            cfg.inventory.hard_cap_usd > 0.0 && cfg.inventory.hard_cap_buffer_ratio >= 1.0,
+            "hard_cap_usd must be > 0 and hard_cap_buffer_ratio >= 1.0"
+        );
+        anyhow::ensure!(
+            cfg.inventory.soft_cap_ratio > 0.0 && cfg.inventory.soft_cap_ratio < 1.0,
+            "soft_cap_ratio must be in (0, 1)"
+        );
+        anyhow::ensure!(
+            cfg.risk.flatten_timeout_secs >= 10 && cfg.risk.flatten_log_interval_secs >= 1,
+            "flatten_timeout_secs must be >= 10 and flatten_log_interval_secs >= 1"
+        );
+        anyhow::ensure!(
+            cfg.risk.max_plausible_notional_to_equity_ratio > 0.0,
+            "max_plausible_notional_to_equity_ratio must be > 0"
         );
         Ok(cfg)
     }
