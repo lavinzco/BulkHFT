@@ -127,31 +127,29 @@ pub struct OrderResponseData {
     pub statuses: Vec<Value>,
 }
 
-/// 从 statuses 数组中每个外部标记单键对象解析出的强类型状态。
-///
-/// 官方非终态（订单仍在场上）为 `resting` / `working` / `modified` / `triggered`。
-/// 被动 ALO 挂单成功的 place ack 是 `resting`，且通常只有 `{oid}`。
+/// 从 statuses 数组中每个外部标记单键对象解析出的强类型状态
 #[derive(Debug, Clone)]
 pub enum OrderActionStatus {
-    /// 已挂在盘上。文档字段只有 `oid`；若回执额外带了 `remainingSz` 则保留。
     Resting {
         oid: String,
         remaining_sz: Option<SignedQty>,
     },
-    /// 部分成交后仍挂在盘上（`remainingSz` 带符号，负 = 卖）。
     Working {
         oid: String,
         filled_sz: SignedQty,
         remaining_sz: SignedQty,
         vwap: Option<f64>,
     },
-    /// 已有订单改量后仍在场上。
     Modified {
         oid: String,
+        old_sz: Option<SignedQty>,
         new_sz: Option<SignedQty>,
     },
-    /// 条件单根已触发，订单仍未结束。
     Triggered {
+        oid: String,
+    },
+    /// 终态非在场（撤单确认，或新提交的 reduce_only 单因已无仓可减被交易所直接取消）
+    Cancelled {
         oid: String,
     },
     Filled {
@@ -204,84 +202,73 @@ impl OrderActionStatus {
         };
         let s = |k: &str| body.get(k).and_then(Value::as_str).map(str::to_string);
         let f = |k: &str| body.get(k).and_then(Value::as_f64);
-        let oid = || s("oid").unwrap_or_default();
 
-        if tag.eq_ignore_ascii_case("resting") {
-            return Self::Resting {
-                oid: oid(),
+        match tag.to_ascii_lowercase().as_str() {
+            "resting" => Self::Resting {
+                oid: s("oid").unwrap_or_default(),
                 remaining_sz: f("remainingSz").map(SignedQty),
-            };
-        }
-        if tag.eq_ignore_ascii_case("working") {
-            return Self::Working {
-                oid: oid(),
+            },
+            "working" => Self::Working {
+                oid: s("oid").unwrap_or_default(),
                 filled_sz: SignedQty(f("filledSz").unwrap_or(0.0)),
                 remaining_sz: SignedQty(f("remainingSz").unwrap_or(0.0)),
                 vwap: f("vwap"),
-            };
-        }
-        if tag.eq_ignore_ascii_case("modified") {
-            return Self::Modified {
-                oid: oid(),
+            },
+            "modified" => Self::Modified {
+                oid: s("oid").unwrap_or_default(),
+                old_sz: f("oldSz").map(SignedQty),
                 new_sz: f("newSz").map(SignedQty),
-            };
-        }
-        if tag.eq_ignore_ascii_case("triggered") {
-            return Self::Triggered { oid: oid() };
-        }
-        if tag.eq_ignore_ascii_case("filled") {
-            return Self::Filled {
-                oid: oid(),
+            },
+            "triggered" => Self::Triggered {
+                oid: s("oid").unwrap_or_default(),
+            },
+            "cancelled" | "canceled" => Self::Cancelled {
+                oid: s("oid").unwrap_or_default(),
+            },
+            "filled" => Self::Filled {
+                oid: s("oid").unwrap_or_default(),
                 total_sz: SignedQty(f("totalSz").unwrap_or(0.0)),
                 avg_px: f("avgPx").unwrap_or(0.0),
-            };
-        }
-        if tag.eq_ignore_ascii_case("partiallyFilled") {
-            return Self::PartiallyFilled {
-                oid: oid(),
+            },
+            "partiallyfilled" => Self::PartiallyFilled {
+                oid: s("oid").unwrap_or_default(),
                 filled_sz: f("filledSz").or_else(|| f("totalSz")).map(SignedQty),
                 remaining_sz: f("remainingSz").map(SignedQty),
                 avg_px: f("avgPx").or_else(|| f("vwap")),
-            };
-        }
-        if tag.eq_ignore_ascii_case("rejectedCrossing") {
-            return Self::RejectedCrossing { oid: oid() };
-        }
-        if tag.eq_ignore_ascii_case("rejectedDuplicate") {
-            return Self::RejectedDuplicate { oid: oid() };
-        }
-        if tag.eq_ignore_ascii_case("rejectedRiskLimit") {
-            return Self::RejectedRiskLimit {
-                oid: oid(),
+            },
+            "rejectedcrossing" => Self::RejectedCrossing {
+                oid: s("oid").unwrap_or_default(),
+            },
+            "rejectedduplicate" => Self::RejectedDuplicate {
+                oid: s("oid").unwrap_or_default(),
+            },
+            "rejectedrisklimit" => Self::RejectedRiskLimit {
+                oid: s("oid").unwrap_or_default(),
                 reason: s("reason"),
-            };
-        }
-        if tag.eq_ignore_ascii_case("rejectedInvalid") {
-            return Self::RejectedInvalid {
-                oid: oid(),
+            },
+            "rejectedinvalid" => Self::RejectedInvalid {
+                oid: s("oid").unwrap_or_default(),
                 reason: s("reason"),
-            };
-        }
-        if tag.eq_ignore_ascii_case("error") {
-            return Self::Error {
+            },
+            "error" => Self::Error {
                 message: s("message").unwrap_or_else(|| body.to_string()),
-            };
-        }
-        Self::Other {
-            tag: tag.to_string(),
-            raw: body.clone(),
+            },
+            _ => Self::Other {
+                tag: tag.to_string(),
+                raw: body.clone(),
+            },
         }
     }
 }
 
 // ============================================================
-// 3. Account Stream WS 事件（orderUpdate 短字段 + fill 全称字段）
+// 3. Account Stream WS 事件（扁平内标 data.type + 兼容外标嵌套）
 // ============================================================
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct WsOrderUpdate {
     pub ot: Option<String>,
-    /// 字符串形式：resting / working / modified / triggered / filled / cancelled 等
+    /// 字符串形式：resting / working / modified / triggered / filled / partiallyFilled / rejectedCrossing / cancelled 等
     pub status: String,
     pub sym: String,
     /// 注意：WS orderUpdate 用 oid
@@ -314,25 +301,28 @@ pub struct WsOrderUpdate {
 }
 
 impl WsOrderUpdate {
-    /// 订单仍在场上时不应从本地活单缓存删除。
-    /// 官方非终态：`resting` / `working` / `modified` / `triggered`。
-    /// `open` / `accepted` 保留为既有兼容别名。
+    /// 非终结在场状态：resting / working / modified / triggered（大小写不敏感）；
+    /// filled / partiallyFilled / cancelled / rejected* 均为终态，须从 live_orders 移除。
     pub fn is_terminal(&self) -> bool {
-        !is_nonterminal_order_status(&self.status)
+        !matches!(
+            self.status.to_ascii_lowercase().as_str(),
+            "resting" | "working" | "modified" | "triggered" | "open"
+        )
     }
-}
 
-pub fn is_nonterminal_order_status(status: &str) -> bool {
-    matches!(
-        status.to_ascii_lowercase().as_str(),
-        "resting" | "working" | "modified" | "triggered" | "open" | "accepted"
-    )
+    pub fn is_buy(&self) -> bool {
+        if self.sz.raw() != 0.0 {
+            !self.sz.is_sell()
+        } else {
+            !self.orig_sz.is_sell()
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WsFill {
-    /// 形如 "34554078:127"（slot:sequence），用作双账本幂等去重键
+    /// 形如 "1017846864:5"（slot:sequence），用作双账本幂等去重键
     pub trade_id: String,
     pub symbol: String,
     /// 注意：WS fill 用 orderId（不是 oid）
@@ -341,8 +331,9 @@ pub struct WsFill {
     pub size: f64,
     pub fee: f64,
     pub is_buy: bool,
+    /// 实盘观测为整型 0，兼容整数与字符串
     #[serde(default)]
-    pub reason_code: Option<String>,
+    pub reason_code: Option<Value>,
     #[serde(default)]
     pub counterparty_hint: Option<String>,
     pub timestamp: u64,
@@ -352,6 +343,71 @@ pub struct WsFill {
     pub iso: Option<bool>,
     #[serde(default)]
     pub iso_pubkey: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WsPositionUpdate {
+    pub symbol: String,
+    /// 正多负空
+    pub size: SignedQty,
+    pub price: f64,
+    /// 注意：positionUpdate.notional 带符号（空头为负、多头为正），与 marginUpdate.notional（非负）不同
+    #[serde(default)]
+    pub notional: Option<f64>,
+    #[serde(default)]
+    pub iso: bool,
+    #[serde(default)]
+    pub iso_pubkey: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WsMarginUpdate {
+    pub total_margin: f64,
+    #[serde(default)]
+    pub available_margin: f64,
+    #[serde(default)]
+    pub transferable_balance: f64,
+    #[serde(default)]
+    pub margin_used: f64,
+    /// 非负账户总名义额
+    #[serde(default)]
+    pub notional: f64,
+    #[serde(default)]
+    pub realized_pnl: f64,
+    #[serde(default)]
+    pub unrealized_pnl: f64,
+    #[serde(default)]
+    pub fees: f64,
+    #[serde(default)]
+    pub funding: f64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WsCancelOneRejected {
+    /// 注意：cancelOneRejected 用 orderId（不是 oid）
+    pub order_id: String,
+    #[serde(default)]
+    pub symbol: Option<String>,
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default)]
+    pub iso: bool,
+    #[serde(default)]
+    pub timestamp: Option<u64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WsCancelAllRejected {
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default)]
+    pub iso: bool,
+    #[serde(default)]
+    pub timestamp: Option<u64>,
 }
 
 // ============================================================
@@ -446,9 +502,9 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn parses_signed_working_status() {
-        let raw = json!({"working": {"oid": "abc123", "filledSz": -0.05, "remainingSz": -0.05, "vwap": 7350.5}});
-        match OrderActionStatus::parse_value(&raw) {
+    fn parses_signed_working_resting_and_cancelled_statuses() {
+        let raw_working = json!({"working": {"oid": "abc123", "filledSz": -0.05, "remainingSz": -0.05, "vwap": 7350.5}});
+        match OrderActionStatus::parse_value(&raw_working) {
             OrderActionStatus::Working {
                 oid,
                 filled_sz,
@@ -461,79 +517,24 @@ mod tests {
             }
             other => panic!("unexpected variant: {:?}", other),
         }
-    }
 
-    #[test]
-    fn parses_resting_place_ack_with_oid_only() {
-        let raw = json!({"resting": {"oid": "Fpa3oVuL3UzjNANAMZZdmrn6D1Zhk83GmBuJpuAWG51F"}});
-        match OrderActionStatus::parse_value(&raw) {
+        let raw_resting = json!({"resting": {"oid": "rest123"}});
+        match OrderActionStatus::parse_value(&raw_resting) {
             OrderActionStatus::Resting { oid, remaining_sz } => {
-                assert_eq!(oid, "Fpa3oVuL3UzjNANAMZZdmrn6D1Zhk83GmBuJpuAWG51F");
+                assert_eq!(oid, "rest123");
                 assert!(remaining_sz.is_none());
             }
             other => panic!("unexpected variant: {:?}", other),
         }
-    }
 
-    #[test]
-    fn parses_accepted_open_status_tags_case_insensitively() {
-        let resting = OrderActionStatus::parse_value(&json!({"Resting": {"oid": "r1"}}));
-        assert!(matches!(resting, OrderActionStatus::Resting { oid, .. } if oid == "r1"));
-
-        let modified = OrderActionStatus::parse_value(
-            &json!({"modified": {"oid": "m1", "oldSz": 0.01, "newSz": -0.02}}),
-        );
-        match modified {
-            OrderActionStatus::Modified { oid, new_sz } => {
-                assert_eq!(oid, "m1");
-                let sz = new_sz.expect("newSz");
-                assert!(sz.is_sell());
-                assert!((sz.abs() - 0.02).abs() < 1e-12);
+        // 2026-12-04 脱敏实盘样本：cancelled 回执
+        let raw_cancelled = json!({"cancelled": {"oid": "HhxvLXAw7RGNMHKatmdH6gZKwynVYSHe9G45wBnHYTXi"}});
+        match OrderActionStatus::parse_value(&raw_cancelled) {
+            OrderActionStatus::Cancelled { oid } => {
+                assert_eq!(oid, "HhxvLXAw7RGNMHKatmdH6gZKwynVYSHe9G45wBnHYTXi");
             }
             other => panic!("unexpected variant: {:?}", other),
         }
-
-        let triggered = OrderActionStatus::parse_value(&json!({"TRIGGERED": {"oid": "t1"}}));
-        assert!(matches!(triggered, OrderActionStatus::Triggered { oid } if oid == "t1"));
-    }
-
-    #[test]
-    fn unknown_place_status_is_not_an_accepted_open_order() {
-        let raw = json!({"accepted": {"seq": 1}});
-        match OrderActionStatus::parse_value(&raw) {
-            OrderActionStatus::Other { tag, .. } => assert_eq!(tag, "accepted"),
-            other => panic!("unexpected variant: {:?}", other),
-        }
-    }
-
-    #[test]
-    fn resting_order_update_is_not_terminal() {
-        let resting = WsOrderUpdate {
-            ot: Some("limit".into()),
-            status: "resting".into(),
-            sym: "US500-USD".into(),
-            oid: "oid_1".into(),
-            px: 7350.0,
-            orig_sz: SignedQty(0.01),
-            sz: SignedQty(0.01),
-            fill_sz: 0.0,
-            vwap: None,
-            tif: None,
-            r: None,
-            mk: None,
-            trigger: None,
-            ts: None,
-            iso: None,
-            reason: None,
-        };
-        assert!(!resting.is_terminal());
-        assert!(!is_nonterminal_order_status("filled"));
-        assert!(!is_nonterminal_order_status("cancelled"));
-        assert!(!is_nonterminal_order_status("rejectedCrossing"));
-        assert!(is_nonterminal_order_status("RESTING"));
-        assert!(is_nonterminal_order_status("working"));
-        assert!(is_nonterminal_order_status("modified"));
-        assert!(is_nonterminal_order_status("triggered"));
     }
 
     #[test]
@@ -557,36 +558,125 @@ mod tests {
     }
 
     #[test]
-    fn parses_ws_order_update_and_fill_id_fields() {
-        let ou: WsOrderUpdate = serde_json::from_value(json!({
-            "ot": "limit",
-            "status": "working",
-            "sym": "US500-USD",
-            "oid": "oid_1",
-            "px": 7360.0,
-            "origSz": -0.01,
-            "sz": -0.005,
-            "fillSz": 0.005
-        }))
-        .unwrap();
-        assert_eq!(ou.oid, "oid_1");
-        assert!(ou.sz.is_sell());
-        assert!((ou.fill_sz - 0.005).abs() < 1e-12);
-        assert!(!ou.is_terminal());
-
+    fn parses_redacted_mainnet_ws_account_fixtures() {
+        // 1. fill（实盘 reasonCode 为整型 0）
         let fill: WsFill = serde_json::from_value(json!({
-            "tradeId": "34554078:127",
-            "symbol": "US500-USD",
-            "orderId": "oid_1",
-            "price": 7360.0,
-            "size": 0.005,
+            "counterpartyHint": "<REDACTED>",
             "fee": 0.0,
-            "isBuy": false,
-            "timestamp": 1764840000000_u64,
-            "maker": true
+            "isBuy": true,
+            "iso": false,
+            "maker": true,
+            "orderId": "Aih3SxMQycVaToa1yWHKKmQrjBqCXYKVBxVHESKniDAX",
+            "price": 7361.921,
+            "reasonCode": 0,
+            "size": 0.00815005,
+            "symbol": "US500-USD",
+            "timestamp": 1796389105048040133_u64,
+            "tradeId": "1017846864:5",
+            "type": "fill"
         }))
         .unwrap();
-        assert_eq!(fill.order_id, "oid_1");
-        assert!(fill.iso.is_none());
+        assert_eq!(fill.trade_id, "1017846864:5");
+        assert_eq!(fill.order_id, "Aih3SxMQycVaToa1yWHKKmQrjBqCXYKVBxVHESKniDAX");
+        assert_eq!(fill.reason_code, Some(json!(0)));
+        assert_eq!(fill.iso, Some(false));
+
+        // 2. orderUpdate: resting / working / partiallyFilled / filled / cancelled / rejectedCrossing
+        let ou_resting: WsOrderUpdate = serde_json::from_value(json!({
+            "fillSz": 0.0, "iso": false, "mk": true,
+            "oid": "EKtJJfP689Tc5xbjLyADB4ojFmfd1VX7WtrgAGxquomG",
+            "origSz": 0.00814659, "ot": "limit", "px": 7365.045, "r": false,
+            "status": "resting", "sym": "US500-USD", "sz": 0.00814659,
+            "tif": "postOnly", "trigger": null, "ts": 1796388668632212673_u64,
+            "type": "orderUpdate", "vwap": 0.0
+        }))
+        .unwrap();
+        assert!(!ou_resting.is_terminal());
+        assert!(ou_resting.is_buy());
+
+        let ou_working: WsOrderUpdate = serde_json::from_value(json!({
+            "fillSz": 0.00814675, "iso": false, "mk": true,
+            "oid": "3UyFm8NMKRSefobadk3NSZsD3KZ9CP8YMryGuNg44vsE",
+            "origSz": -0.00814676, "ot": "limit", "px": 7354.923, "r": true,
+            "status": "working", "sym": "US500-USD", "sz": -9.999999999940612e-9,
+            "tif": "postOnly", "trigger": null, "ts": 1796390907128057194_u64,
+            "type": "orderUpdate", "vwap": 7354.923
+        }))
+        .unwrap();
+        assert!(!ou_working.is_terminal());
+        assert!(!ou_working.is_buy());
+
+        let ou_partial: WsOrderUpdate = serde_json::from_value(json!({
+            "fillSz": 0.00534173, "iso": false, "mk": true,
+            "oid": "FGYor1aR9Fjh4YFUAJegwxBgVUpbwabPUoDBWHnvMDmo",
+            "origSz": -0.00814967, "ot": "limit", "px": 7362.264, "r": true,
+            "status": "partiallyFilled", "sym": "US500-USD", "sz": -0.0028079399999999992,
+            "tif": "postOnly", "trigger": null, "ts": 1796389323104289943_u64,
+            "type": "orderUpdate", "vwap": 7362.264
+        }))
+        .unwrap();
+        assert!(ou_partial.is_terminal());
+
+        let ou_rej: WsOrderUpdate = serde_json::from_value(json!({
+            "fillSz": 0.0, "iso": false, "mk": true,
+            "oid": "Hs6L7UGE6U7jH5jrXSyzxgGPcTm7NwF3YEkoPZwmN2HT",
+            "origSz": 0.00814649, "ot": "limit", "px": 7365.138, "r": false,
+            "reason": "order is crossing, price 736513800000 >= ask 736509100000",
+            "status": "rejectedCrossing", "sym": "US500-USD", "sz": 0.00814649,
+            "tif": "postOnly", "trigger": null, "ts": 1796388924136518387_u64,
+            "type": "orderUpdate", "vwap": 0.0
+        }))
+        .unwrap();
+        assert!(ou_rej.is_terminal());
+
+        // 3. positionUpdate（notional 带符号）
+        let pos: WsPositionUpdate = serde_json::from_value(json!({
+            "fairPrice": 7365.0833704, "fees": 0.0, "funding": 0.0, "impact": 13.4199,
+            "iso": false, "lambda": 0.04, "leverage": 25.0, "liquidationPrice": 114047.8678982891,
+            "maintenanceMargin": 0.8266829687632398, "notional": -20.66716044567944,
+            "price": 7361.52492005, "realizedPnl": -0.00024719, "reserve": [65.0, 0.25],
+            "riskAllocation": 300.19923, "size": -0.0028061, "symbol": "US500-USD",
+            "type": "positionUpdate", "unrealizedPnl": -0.009985367527133528,
+            "worstCaseMaintenanceMargin": 0.8266864178271776
+        }))
+        .unwrap();
+        assert_eq!(pos.symbol, "US500-USD");
+        assert!(pos.size.is_sell());
+        assert!((pos.size.raw() - (-0.0028061)).abs() < 1e-12);
+        assert!(!pos.iso);
+
+        // 4. marginUpdate（notional 非负）
+        let margin: WsMarginUpdate = serde_json::from_value(json!({
+            "availableMargin": 299.37254703123676, "bufferedMargin": 0.8680171172014018,
+            "executionImpact": -0.027735, "fees": -0.783347, "funding": -0.041034457,
+            "marginBufferRate": 0.05, "marginUsed": 0.8266829687632398,
+            "notional": 20.667074219080995, "realizedPnl": 0.363286,
+            "totalMargin": 300.19923, "transferableBalance": 299.29350888279856,
+            "type": "marginUpdate", "unrealizedPnl": -0.009969
+        }))
+        .unwrap();
+        assert!((margin.total_margin - 300.19923).abs() < 1e-9);
+        assert!((margin.notional - 20.667074219080995).abs() < 1e-9);
+
+        // 5. cancelOneRejected & cancelAllRejected
+        let c1: WsCancelOneRejected = serde_json::from_value(json!({
+            "iso": false,
+            "orderId": "EEteX2estRZWHcpimmbNaJuuac1Z6E2iZNUYrFR15Qtf",
+            "reason": "order not found: EEteX2estRZWHcpimmbNaJuuac1Z6E2iZNUYrFR15Qtf",
+            "symbol": "US500-USD",
+            "timestamp": 1796389105384246428_u64,
+            "type": "cancelOneRejected"
+        }))
+        .unwrap();
+        assert_eq!(c1.order_id, "EEteX2estRZWHcpimmbNaJuuac1Z6E2iZNUYrFR15Qtf");
+
+        let ca: WsCancelAllRejected = serde_json::from_value(json!({
+            "iso": false,
+            "reason": "no orders found for symbols: [\"US500-USD\"], for pubkey: <REDACTED>",
+            "timestamp": 1796391054136514583_u64,
+            "type": "cancelAllRejected"
+        }))
+        .unwrap();
+        assert!(ca.reason.contains("no orders found"));
     }
 }

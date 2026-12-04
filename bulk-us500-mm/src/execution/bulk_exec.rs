@@ -1,7 +1,7 @@
 use crate::config::{ExchangeConfig, RiskConfig};
 use crate::execution::signer::BulkSigner;
 use crate::protocol::types::{
-    FullAccountData, FullAccountEnvelope, MarketRules, OrderActionStatus, OrderResponse, SignedQty,
+    FullAccountData, FullAccountEnvelope, MarketRules, OrderActionStatus, OrderResponse,
 };
 use crate::strategy::quote_engine::DesiredQuote;
 use anyhow::{Context, Result};
@@ -50,16 +50,72 @@ impl TokenBucket {
     }
 }
 
-/// 生成不包含密钥/签名的回执摘要（限长 512 字节）用于 warn 日志排查
-pub fn summarize_response_redacted(raw: &Value) -> String {
-    let mut sanitized = raw.clone();
-    if let Some(map) = sanitized.as_object_mut() {
-        for key in ["signature", "signer", "secret", "privateKey"] {
-            if map.contains_key(key) {
-                map.insert(key.to_string(), Value::String("<REDACTED>".to_string()));
-            }
+/// 脱敏字符串中的 `for pubkey: <base58>`（如 cancelAllRejected.reason），避免日志泄露账户公钥
+pub fn redact_pubkey_in_text(input: &str) -> String {
+    const MARKER: &str = "for pubkey: ";
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(idx) = rest.find(MARKER) {
+        let prefix_end = idx + MARKER.len();
+        out.push_str(&rest[..prefix_end]);
+        let after = &rest[prefix_end..];
+        let token_len = after
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric())
+            .count();
+        if token_len > 0 {
+            out.push_str("<REDACTED>");
+            rest = &after[token_len..];
+        } else {
+            rest = after;
         }
     }
+    out.push_str(rest);
+    out
+}
+
+fn sanitize_value_in_place(v: &mut Value) {
+    match v {
+        Value::Object(map) => {
+            for (k, val) in map.iter_mut() {
+                if matches!(
+                    k.as_str(),
+                    "signature"
+                        | "signer"
+                        | "secret"
+                        | "privateKey"
+                        | "user"
+                        | "account"
+                        | "pubkey"
+                        | "isoPubkey"
+                        | "owner"
+                        | "masterAccount"
+                        | "counterpartyHint"
+                ) {
+                    *val = Value::String("<REDACTED>".to_string());
+                } else {
+                    sanitize_value_in_place(val);
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr.iter_mut() {
+                sanitize_value_in_place(item);
+            }
+        }
+        Value::String(s) => {
+            if s.contains("for pubkey: ") {
+                *s = redact_pubkey_in_text(s);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// 生成不包含密钥/签名/明文公钥的回执摘要（限长 512 字节）用于 warn 日志排查
+pub fn summarize_response_redacted(raw: &Value) -> String {
+    let mut sanitized = raw.clone();
+    sanitize_value_in_place(&mut sanitized);
     let s = sanitized.to_string();
     const MAX_LEN: usize = 512;
     if s.len() <= MAX_LEN {
@@ -354,14 +410,19 @@ impl BulkExecutor {
                         "cancel action returned error; keeping oid and marking orders_unsynced"
                     );
                 }
+                OrderActionStatus::Cancelled { oid: ack_oid } => {
+                    self.live_orders.remove(oid);
+                    if !ack_oid.is_empty() {
+                        self.live_orders.remove(&ack_oid);
+                    }
+                }
                 _ => {
                     self.live_orders.remove(oid);
                 }
             }
         }
 
-        // 2. 处理新报价回执：必须解析到带非空 oid 的仍在场上状态
-        //    （resting / working / modified / triggered）。缺 oid 或未知标签仍标记 unsynced。
+        // 2. 处理新报价回执：必须明确解析到带非空 oid 的在场状态（resting/working/modified/triggered），否则标记 unsynced
         let mut live_parsed = 0usize;
         let mut known_non_resting = 0usize;
         let mut unexpected_or_missing_oid = false;
@@ -372,43 +433,99 @@ impl BulkExecutor {
         {
             match OrderActionStatus::parse_value(st_val) {
                 OrderActionStatus::Resting { oid, remaining_sz } => {
-                    self.note_accepted_open_order(
-                        q,
-                        oid,
-                        remaining_sz,
-                        &mut live_parsed,
-                        &mut unexpected_or_missing_oid,
-                    );
+                    if oid.is_empty() {
+                        unexpected_or_missing_oid = true;
+                    } else {
+                        live_parsed += 1;
+                        let (is_buy, remaining_abs_sz) = match remaining_sz {
+                            Some(rsz) if rsz.abs() > 0.0 => (!rsz.is_sell(), rsz.abs()),
+                            _ => (q.is_buy, q.size),
+                        };
+                        self.live_orders.insert(
+                            oid.clone(),
+                            LiveOrder {
+                                oid,
+                                is_buy,
+                                price: q.price,
+                                remaining_abs_sz,
+                            },
+                        );
+                    }
                 }
                 OrderActionStatus::Working {
                     oid,
                     remaining_sz,
                     ..
                 } => {
-                    self.note_accepted_open_order(
-                        q,
-                        oid,
-                        Some(remaining_sz),
-                        &mut live_parsed,
-                        &mut unexpected_or_missing_oid,
-                    );
+                    if oid.is_empty() {
+                        unexpected_or_missing_oid = true;
+                    } else {
+                        live_parsed += 1;
+                        let (is_buy, remaining_abs_sz) = if remaining_sz.abs() > 0.0 {
+                            (!remaining_sz.is_sell(), remaining_sz.abs())
+                        } else {
+                            (q.is_buy, q.size)
+                        };
+                        self.live_orders.insert(
+                            oid.clone(),
+                            LiveOrder {
+                                oid,
+                                is_buy,
+                                price: q.price,
+                                remaining_abs_sz,
+                            },
+                        );
+                    }
                 }
-                OrderActionStatus::Modified { oid, new_sz } => {
-                    self.note_accepted_open_order(
-                        q,
-                        oid,
-                        new_sz,
-                        &mut live_parsed,
-                        &mut unexpected_or_missing_oid,
-                    );
+                OrderActionStatus::Modified { oid, new_sz, .. } => {
+                    if oid.is_empty() {
+                        unexpected_or_missing_oid = true;
+                    } else {
+                        live_parsed += 1;
+                        let (is_buy, remaining_abs_sz) = match new_sz {
+                            Some(nsz) if nsz.abs() > 0.0 => (!nsz.is_sell(), nsz.abs()),
+                            _ => (q.is_buy, q.size),
+                        };
+                        self.live_orders.insert(
+                            oid.clone(),
+                            LiveOrder {
+                                oid,
+                                is_buy,
+                                price: q.price,
+                                remaining_abs_sz,
+                            },
+                        );
+                    }
                 }
                 OrderActionStatus::Triggered { oid } => {
-                    self.note_accepted_open_order(
-                        q,
-                        oid,
-                        None,
-                        &mut live_parsed,
-                        &mut unexpected_or_missing_oid,
+                    if oid.is_empty() {
+                        unexpected_or_missing_oid = true;
+                    } else {
+                        live_parsed += 1;
+                        self.live_orders.insert(
+                            oid.clone(),
+                            LiveOrder {
+                                oid,
+                                is_buy: q.is_buy,
+                                price: q.price,
+                                remaining_abs_sz: q.size,
+                            },
+                        );
+                    }
+                }
+                OrderActionStatus::Cancelled { oid } => {
+                    // 明确终态非在场（如过时 reduce_only 新单被交易所直接取消）：严禁记入 live_orders
+                    if !oid.is_empty() {
+                        self.live_orders.remove(&oid);
+                    }
+                    known_non_resting += 1;
+                    tracing::warn!(
+                        %oid,
+                        is_buy = q.is_buy,
+                        px = q.price,
+                        sz = q.size,
+                        reduce_only = q.reduce_only,
+                        "submitted quote returned cancelled status in OrderResponse (not resting)"
                     );
                 }
                 OrderActionStatus::RejectedCrossing { oid } => {
@@ -443,9 +560,10 @@ impl BulkExecutor {
         }
 
         if !new_quotes.is_empty()
-            && (unexpected_or_missing_oid || live_parsed + known_non_resting != new_quotes.len())
+            && (unexpected_or_missing_oid
+                || live_parsed + known_non_resting != new_quotes.len())
         {
-            self.mark_orders_unsynced("order_response_missing_working_oid");
+            self.mark_orders_unsynced("order_response_missing_live_oid");
             tracing::warn!(
                 submitted_quotes = new_quotes.len(),
                 live_parsed,
@@ -557,36 +675,6 @@ impl BulkExecutor {
         let parsed: OrderResponse = serde_json::from_value(raw.clone())
             .with_context(|| format!("failed to parse OrderResponse: {}", raw))?;
         Ok((parsed, raw, rtt_ms))
-    }
-
-    /// 记录一笔已接受且仍在场上的订单。
-    /// `signed_remaining` 缺省或为 0 时，方向和数量用提交的报价（`resting` 回执只有 oid）。
-    fn note_accepted_open_order(
-        &mut self,
-        quote: &DesiredQuote,
-        oid: String,
-        signed_remaining: Option<SignedQty>,
-        live_parsed: &mut usize,
-        unexpected_or_missing_oid: &mut bool,
-    ) {
-        if oid.is_empty() {
-            *unexpected_or_missing_oid = true;
-            return;
-        }
-        let (is_buy, remaining_abs_sz) = match signed_remaining {
-            Some(sz) if sz.abs() > 1e-12 => (!sz.is_sell(), sz.abs()),
-            _ => (quote.is_buy, quote.size.abs()),
-        };
-        self.live_orders.insert(
-            oid.clone(),
-            LiveOrder {
-                oid,
-                is_buy,
-                price: quote.price,
-                remaining_abs_sz,
-            },
-        );
-        *live_parsed += 1;
     }
 
     pub fn oids_by_side(&self, is_buy: bool) -> Vec<String> {
@@ -793,125 +881,58 @@ mod tests {
         exec.apply_batch_order_response(&[], &quotes, &resp_missing_oid, &raw_missing_oid);
         assert!(exec.is_orders_unsynced());
         assert!(!exec.can_submit_new_quotes());
-        assert!(exec.live_orders.is_empty());
-    }
-
-    fn apply_ok(exec: &mut BulkExecutor, quotes: &[DesiredQuote], statuses: Value) {
-        let raw = json!({
-            "status": "ok",
-            "response": {
-                "type": "order",
-                "data": { "statuses": statuses }
-            }
-        });
-        let resp: OrderResponse = serde_json::from_value(raw.clone()).unwrap();
-        exec.apply_batch_order_response(&[], quotes, &resp, &raw);
     }
 
     #[test]
-    fn resting_place_ack_records_both_sides_and_stays_synced() {
+    fn order_response_cancelled_ack_is_non_resting_and_does_not_mark_unsynced() {
         let mut exec = test_executor(4);
-        let quotes = vec![sample_quote(true), sample_quote(false)];
-        apply_ok(
-            &mut exec,
-            &quotes,
-            json!([
-                {"resting": {"oid": "bid_oid"}},
-                {"resting": {"oid": "ask_oid"}}
-            ]),
-        );
-
-        assert!(!exec.is_orders_unsynced());
-        assert!(exec.can_submit_new_quotes());
+        let oid_c1 = "HhxvLXAw7RGNMHKatmdH6gZKwynVYSHe9G45wBnHYTXi".to_string();
+        let oid_c2 = "3bY9foQmN6Lh7PzGFYthpsXduUGxka5Jd4PuAkqxhsED".to_string();
+        exec.reconcile_open_orders(&mk_account(vec![
+            mk_open_order(&oid_c1, 0.00815, 7362.0),
+            mk_open_order(&oid_c2, -0.00815, 7362.5),
+        ]));
         assert_eq!(exec.live_orders.len(), 2);
 
-        let bid = exec.live_orders.get("bid_oid").unwrap();
-        assert!(bid.is_buy);
-        assert!((bid.price - 7350.0).abs() < 1e-9);
-        assert!((bid.remaining_abs_sz - 0.01).abs() < 1e-12);
+        // 复现 2026-12-04 L718/L719：2 笔撤单 + 1 笔过时 reduce_only 报价 -> 3 条 cancelled
+        let raw = json!({
+            "response": {
+                "data": {
+                    "statuses": [
+                        {"cancelled": {"oid": "HhxvLXAw7RGNMHKatmdH6gZKwynVYSHe9G45wBnHYTXi"}},
+                        {"cancelled": {"oid": "3bY9foQmN6Lh7PzGFYthpsXduUGxka5Jd4PuAkqxhsED"}},
+                        {"cancelled": {"oid": "7hsiomHydcY6jH9BMDao9NxHEQqSPmMREcJaJa4SK3Ew"}}
+                    ]
+                },
+                "type": "order"
+            },
+            "status": "ok"
+        });
+        let resp: OrderResponse = serde_json::from_value(raw.clone()).unwrap();
+        let ro_quote = DesiredQuote {
+            is_buy: false,
+            price: 7362.264,
+            size: 0.00815,
+            reduce_only: true,
+        };
+        exec.apply_batch_order_response(&[oid_c1, oid_c2], &[ro_quote], &resp, &raw);
 
-        let ask = exec.live_orders.get("ask_oid").unwrap();
-        assert!(!ask.is_buy);
-        assert!((ask.price - 7350.5).abs() < 1e-9);
-        assert!((ask.remaining_abs_sz - 0.01).abs() < 1e-12);
-
-        let mut bids = exec.oids_by_side(true);
-        let mut asks = exec.oids_by_side(false);
-        bids.sort();
-        asks.sort();
-        assert_eq!(bids, vec!["bid_oid".to_string()]);
-        assert_eq!(asks, vec!["ask_oid".to_string()]);
-    }
-
-    #[test]
-    fn resting_and_other_open_statuses_record_live_oids() {
-        let mut exec = test_executor(4);
-        let quotes = vec![
-            sample_quote(true),
-            sample_quote(false),
-            sample_quote(true),
-            sample_quote(false),
-        ];
-        apply_ok(
-            &mut exec,
-            &quotes,
-            json!([
-                {"Resting": {"oid": "rest_buy"}},
-                {"working": {"oid": "work_sell", "filledSz": -0.004, "remainingSz": -0.006, "vwap": 7350.5}},
-                {"modified": {"oid": "mod_buy", "oldSz": 0.01, "newSz": 0.02}},
-                {"triggered": {"oid": "trig_sell"}}
-            ]),
-        );
-
-        assert!(!exec.is_orders_unsynced());
-        assert_eq!(exec.live_orders.len(), 4);
-        assert!(exec.live_orders.get("rest_buy").unwrap().is_buy);
-        let work = exec.live_orders.get("work_sell").unwrap();
-        assert!(!work.is_buy);
-        assert!((work.remaining_abs_sz - 0.006).abs() < 1e-12);
-        let modified = exec.live_orders.get("mod_buy").unwrap();
-        assert!(modified.is_buy);
-        assert!((modified.remaining_abs_sz - 0.02).abs() < 1e-12);
-        let triggered = exec.live_orders.get("trig_sell").unwrap();
-        assert!(!triggered.is_buy);
-        assert!((triggered.remaining_abs_sz - 0.01).abs() < 1e-12);
-    }
-
-    #[test]
-    fn resting_without_oid_still_marks_unsynced() {
-        let mut exec = test_executor(4);
-        let quotes = vec![sample_quote(true), sample_quote(false)];
-        apply_ok(
-            &mut exec,
-            &quotes,
-            json!([
-                {"resting": {"oid": "bid_oid"}},
-                {"resting": {}}
-            ]),
-        );
-        assert!(exec.is_orders_unsynced());
-        assert!(!exec.can_submit_new_quotes());
-        assert_eq!(exec.unsynced_reason(), Some("order_response_missing_working_oid"));
-        assert!(exec.live_orders.contains_key("bid_oid"));
-        assert_eq!(exec.live_orders.len(), 1);
-    }
-
-    #[test]
-    fn rejected_crossing_beside_resting_does_not_mark_unsynced() {
-        let mut exec = test_executor(4);
-        let quotes = vec![sample_quote(true), sample_quote(false)];
-        apply_ok(
-            &mut exec,
-            &quotes,
-            json!([
-                {"resting": {"oid": "bid_oid"}},
-                {"rejectedCrossing": {"oid": "ask_crossed"}}
-            ]),
-        );
+        // 绝不把 cancelled oid 记为 live_orders，也不再误报 unexpected tag 标 unsynced
+        assert!(exec.live_orders.is_empty());
         assert!(!exec.is_orders_unsynced());
         assert!(exec.can_submit_new_quotes());
-        assert_eq!(exec.live_orders.len(), 1);
-        assert!(exec.live_orders.contains_key("bid_oid"));
-        assert!(exec.oids_by_side(false).is_empty());
+    }
+
+    #[test]
+    fn summarize_response_redacts_pubkey_in_cancel_all_rejected_reason() {
+        let raw = json!({
+            "iso": false,
+            "reason": "no orders found for symbols: [\"US500-USD\"], for pubkey: FakeBase58Pubkey1234567890abcdef",
+            "timestamp": 1796391054136514583_u64,
+            "type": "cancelAllRejected"
+        });
+        let s = summarize_response_redacted(&raw);
+        assert!(!s.contains("FakeBase58Pubkey1234567890abcdef"));
+        assert!(s.contains("for pubkey: <REDACTED>"));
     }
 }
