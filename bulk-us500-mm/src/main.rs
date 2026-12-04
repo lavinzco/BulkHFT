@@ -11,7 +11,7 @@ use anyhow::Result;
 use clap::Parser;
 use config::{AppConfig, Credentials};
 use execution::{
-    bulk_exec::{BulkExecutor, LiveOrder},
+    bulk_exec::{summarize_response_redacted, BulkExecutor, LiveOrder},
     signer::BulkSigner,
 };
 use futures_util::{SinkExt, StreamExt};
@@ -113,6 +113,92 @@ fn log_flatten_record(rec: &FlattenLogRecord, phase: &'static str) {
     );
 }
 
+/// 退出 flatten、恢复双边报价前的权威 REST 对账闸门结果
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FlattenExitDecision {
+    /// 对账成功、挂单未超限且重评仍为 Allow -> 允许清除 in_flatten_mode 并恢复双边
+    ResumeNormal,
+    /// 对账失败或挂单超限 -> 严禁恢复双边，保持 flatten / 暂停新挂
+    Defer(&'static str),
+    /// 对账后重评返回非 Allow 判决（如仍需减仓 / 冷却 / 硬熔断）
+    Reevaluated(RiskVerdict),
+}
+
+/// 退出 flatten 恢复双边前的纯状态转移闸门（供主循环与单元测试共用）
+#[allow(clippy::too_many_arguments)]
+fn resolve_flatten_exit(
+    reconcile_result: Result<&FullAccountData, &str>,
+    symbol: &str,
+    now: Instant,
+    book: &LocalOrderBook,
+    ref_basis: &RefBasisState,
+    hour_start_equity: f64,
+    day_start_equity: f64,
+    exec: &mut BulkExecutor,
+    inv: &mut InventoryState,
+    guard: &mut RiskGuard,
+    latest_equity: &mut f64,
+) -> FlattenExitDecision {
+    let acct = match reconcile_result {
+        Ok(a) => a,
+        Err(err_msg) => {
+            tracing::warn!(
+                error = err_msg,
+                symbol,
+                net_size = inv.net_size,
+                "failed to reconcile fullAccount before exiting flatten; keeping flatten mode"
+            );
+            return FlattenExitDecision::Defer("post_flatten_reconcile_failed");
+        }
+    };
+
+    exec.reconcile_open_orders(acct);
+    *latest_equity = acct.margin.total_margin;
+    sync_inventory(symbol, acct, inv, "post_flatten_reconcile");
+
+    if exec.is_open_order_cap_exceeded() || exec.is_orders_unsynced() {
+        tracing::warn!(
+            symbol,
+            local_live_orders = exec.live_orders.len(),
+            exchange_open_orders = exec.observed_exchange_open_orders(),
+            cap = exec.max_open_orders(),
+            net_size = inv.net_size,
+            "post-flatten REST reconcile found open orders over cap or unsynced; blocking normal resume"
+        );
+        return FlattenExitDecision::Defer("post_flatten_open_orders_unhealthy");
+    }
+
+    let refreshed_hourly_pnl = *latest_equity - hour_start_equity;
+    let refreshed_daily_pnl = *latest_equity - day_start_equity;
+    let reeval = guard.evaluate(
+        now,
+        book,
+        inv,
+        ref_basis,
+        refreshed_hourly_pnl,
+        refreshed_daily_pnl,
+    );
+    match reeval {
+        RiskVerdict::Allow => {
+            if let Some(tob) = book.top_of_book() {
+                if !guard.is_below_soft_cap(&tob, inv) {
+                    tracing::warn!(
+                        symbol,
+                        net_size = inv.net_size,
+                        notional_usd = (inv.net_size * tob.mid_px).abs(),
+                        "post-flatten REST reconcile still >= soft_cap_ratio; keeping flatten mode"
+                    );
+                    return FlattenExitDecision::Reevaluated(
+                        RiskVerdict::ReduceOnlyFlatten("inventory_hard_cap_flattening"),
+                    );
+                }
+            }
+            FlattenExitDecision::ResumeNormal
+        }
+        other => FlattenExitDecision::Reevaluated(other),
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -127,6 +213,9 @@ async fn main() -> Result<()> {
     let cfg = AppConfig::load(&cli.config)?;
     let creds = Credentials::from_env()?;
     let signer = Arc::new(BulkSigner::new(&creds)?);
+    let max_open_orders = cfg.effective_max_open_orders();
+    let snapshot_jump_limit_usd =
+        3.0 * cfg.quote.level_notional_usd * (cfg.quote.levels_per_side as f64);
 
     install_panic_cancel_hook(
         cfg.exchange.rest_base_url.clone(),
@@ -134,14 +223,20 @@ async fn main() -> Result<()> {
         Arc::clone(&signer),
     );
 
-    let mut exec = BulkExecutor::new(&cfg.exchange, &cfg.risk, Arc::clone(&signer))?;
+    let mut exec = BulkExecutor::new(&cfg.exchange, &cfg.risk, max_open_orders, Arc::clone(&signer))?;
 
     if cli.probe_once {
         return probe::run_probe_once(&cfg, &mut exec, &creds.account_pubkey).await;
     }
 
     let (rules, _) = exec.fetch_market_rules().await?;
-    tracing::info!(?rules, symbol = %cfg.exchange.symbol, "live sandbox engine starting");
+    tracing::info!(
+        ?rules,
+        symbol = %cfg.exchange.symbol,
+        max_open_orders,
+        snapshot_jump_limit_usd,
+        "live sandbox engine starting"
+    );
 
     let hl_rx = if cfg.exchange.enable_hl_ref {
         Some(spawn_hl_ref_task(
@@ -163,6 +258,8 @@ async fn main() -> Result<()> {
     let mut ref_basis = RefBasisState::default();
     let mut hyst = HysteresisState::default();
     let mut in_flatten_mode = false;
+    let mut pending_jump_reconcile = false;
+    let mut last_rest_reconcile_attempt: Option<Instant> = None;
 
     // 基准保证金快照，用于计算纯交易小时/日盈亏
     let (init_acct, _) = exec.fetch_full_account().await?;
@@ -176,6 +273,7 @@ async fn main() -> Result<()> {
         book.clear();
         hyst = HysteresisState::default();
         in_flatten_mode = false;
+        pending_jump_reconcile = false;
         guard.set_account_reconciled(false);
 
         let _ = exec.cancel_all_rest("pre_connect_clean").await;
@@ -238,11 +336,14 @@ async fn main() -> Result<()> {
                                     &v,
                                     &cfg.exchange.symbol,
                                     now,
+                                    snapshot_jump_limit_usd,
+                                    guard.hard_cap_threshold_usd(),
                                     &mut book,
                                     &mut exec,
                                     &mut inv,
                                     &mut ledger,
                                     &mut got_account_snapshot,
+                                    &mut pending_jump_reconcile,
                                     &mut latest_equity,
                                 );
                                 if got_account_snapshot && book.is_initialized() {
@@ -281,6 +382,93 @@ async fn main() -> Result<()> {
                         ledger.poll_markouts(now, tob.mid_px);
                         if let Some(rx) = &hl_rx {
                             ref_basis = basis_tracker.update(tob.mid_px, *rx.borrow(), now);
+                        }
+                    }
+
+                    let mid_now = book.top_of_book().map(|t| t.mid_px).unwrap_or(0.0);
+                    let notional_now = (inv.net_size * mid_now).abs();
+
+                    // [防堆积硬熔断 B] 挂单数超过上限：立即全撤、停止新挂并拉 REST fullAccount 对账
+                    if exec.is_open_order_cap_exceeded() {
+                        tracing::error!(
+                            symbol = %cfg.exchange.symbol,
+                            local_live_orders = exec.live_orders.len(),
+                            exchange_open_orders = exec.observed_exchange_open_orders(),
+                            cap = exec.max_open_orders(),
+                            net_size = inv.net_size,
+                            notional_usd = notional_now,
+                            "open orders cap exceeded; triggering immediate REST cancel_all and reconcile"
+                        );
+                        let _ = exec.cancel_all_rest("open_orders_cap_exceeded").await;
+                        hyst = HysteresisState::default();
+                        last_rest_reconcile_attempt = Some(now);
+                        match exec.fetch_full_account().await {
+                            Ok((acct, _)) => {
+                                exec.reconcile_open_orders(&acct);
+                                latest_equity = acct.margin.total_margin;
+                                sync_inventory(&cfg.exchange.symbol, &acct, &mut inv, "order_cap_reconcile");
+                                if exec.is_open_order_cap_exceeded() {
+                                    tracing::error!(
+                                        symbol = %cfg.exchange.symbol,
+                                        local_live_orders = exec.live_orders.len(),
+                                        exchange_open_orders = exec.observed_exchange_open_orders(),
+                                        cap = exec.max_open_orders(),
+                                        net_size = inv.net_size,
+                                        notional_usd = (inv.net_size * mid_now).abs(),
+                                        "exchange open orders still exceed cap after cancel_all; keeping new quotes halted"
+                                    );
+                                }
+                            }
+                            Err(e) => {
+                                exec.mark_orders_unsynced("order_cap_reconcile_failed");
+                                tracing::error!(error = %e, "REST fullAccount failed after order-cap cancel_all");
+                            }
+                        }
+                        continue;
+                    }
+
+                    // [单次快照名义额跳变保护 F] 先全撤再 REST 对账，决定减仓还是恢复
+                    if pending_jump_reconcile {
+                        pending_jump_reconcile = false;
+                        let _ = exec.cancel_all_rest("ws_snapshot_notional_jump").await;
+                        hyst = HysteresisState::default();
+                        last_rest_reconcile_attempt = Some(now);
+                        match exec.fetch_full_account().await {
+                            Ok((acct, _)) => {
+                                exec.reconcile_open_orders(&acct);
+                                latest_equity = acct.margin.total_margin;
+                                sync_inventory(&cfg.exchange.symbol, &acct, &mut inv, "snapshot_jump_reconcile");
+                            }
+                            Err(e) => {
+                                exec.mark_orders_unsynced("snapshot_jump_reconcile_failed");
+                                tracing::error!(error = %e, "REST fullAccount failed after snapshot notional jump");
+                                continue;
+                            }
+                        }
+                    }
+
+                    // [回执/快照未同步门控 A & C] unsynced 期间禁止发新单，节流拉 REST fullAccount 自愈
+                    if exec.is_orders_unsynced() {
+                        let due = last_rest_reconcile_attempt
+                            .map(|t| now.saturating_duration_since(t) >= Duration::from_millis(1500))
+                            .unwrap_or(true);
+                        if due {
+                            last_rest_reconcile_attempt = Some(now);
+                            match exec.fetch_full_account().await {
+                                Ok((acct, _)) => {
+                                    exec.reconcile_open_orders(&acct);
+                                    latest_equity = acct.margin.total_margin;
+                                    sync_inventory(&cfg.exchange.symbol, &acct, &mut inv, "unsynced_rest_reconcile");
+                                    hyst = HysteresisState::default();
+                                }
+                                Err(e) => {
+                                    tracing::warn!(
+                                        error = %e,
+                                        reason = ?exec.unsynced_reason(),
+                                        "REST reconcile failed while orders_unsynced; keeping new quotes paused"
+                                    );
+                                }
+                            }
                         }
                     }
 
@@ -334,10 +522,76 @@ async fn main() -> Result<()> {
                         }
                     }
 
+                    // [退出 flatten 恢复双边前强制 REST 对账闸门 D]
+                    if matches!(verdict, RiskVerdict::Allow) && in_flatten_mode {
+                        let rest_res = exec.fetch_full_account().await;
+                        let exit_decision = match &rest_res {
+                            Ok((acct, _)) => resolve_flatten_exit(
+                                Ok(acct),
+                                &cfg.exchange.symbol,
+                                now,
+                                &book,
+                                &ref_basis,
+                                hour_start_equity,
+                                day_start_equity,
+                                &mut exec,
+                                &mut inv,
+                                &mut guard,
+                                &mut latest_equity,
+                            ),
+                            Err(e) => {
+                                let msg = e.to_string();
+                                resolve_flatten_exit(
+                                    Err(&msg),
+                                    &cfg.exchange.symbol,
+                                    now,
+                                    &book,
+                                    &ref_basis,
+                                    hour_start_equity,
+                                    day_start_equity,
+                                    &mut exec,
+                                    &mut inv,
+                                    &mut guard,
+                                    &mut latest_equity,
+                                )
+                            }
+                        };
+
+                        match exit_decision {
+                            FlattenExitDecision::ResumeNormal => {
+                                let mid = book.top_of_book().map(|t| t.mid_px).unwrap_or(0.0);
+                                tracing::info!(
+                                    symbol = %cfg.exchange.symbol,
+                                    net_size = inv.net_size,
+                                    mid,
+                                    notional_usd = (inv.net_size * mid).abs(),
+                                    local_live_orders = exec.live_orders.len(),
+                                    exchange_open_orders = exec.observed_exchange_open_orders(),
+                                    hard_cap_usd = cfg.inventory.hard_cap_usd,
+                                    soft_cap_usd = cfg.inventory.hard_cap_usd * cfg.inventory.soft_cap_ratio,
+                                    "REST reconciled below soft_cap_ratio; resuming normal two-sided quoting"
+                                );
+                                in_flatten_mode = false;
+                                hyst = HysteresisState::default();
+                            }
+                            FlattenExitDecision::Defer(defer_reason) => {
+                                if exec.is_open_order_cap_exceeded() {
+                                    let _ = exec.cancel_all_rest(defer_reason).await;
+                                    hyst = HysteresisState::default();
+                                }
+                                continue;
+                            }
+                            FlattenExitDecision::Reevaluated(new_verdict) => {
+                                verdict = new_verdict;
+                            }
+                        }
+                    }
+
                     let quote_mode = match verdict {
                         RiskVerdict::CancelAllHardHalt(reason) => {
                             let mid = book.top_of_book().map(|t| t.mid_px).unwrap_or(0.0);
                             let notional_usd = (inv.net_size * mid).abs();
+                            let _ = exec.cancel_all_rest(reason).await;
                             tracing::error!(
                                 reason,
                                 symbol = %cfg.exchange.symbol,
@@ -349,16 +603,18 @@ async fn main() -> Result<()> {
                                 elapsed_secs = guard.flatten_elapsed_secs(now),
                                 account_equity_usd = ?inv.account_equity_usd,
                                 snapshot_margin_notional_usd = ?inv.snapshot_margin_notional_usd,
-                                hourly_pnl,
-                                daily_pnl,
-                                "HARD HALT triggered"
+                                local_live_orders = exec.live_orders.len(),
+                                exchange_open_orders = exec.observed_exchange_open_orders(),
+                                residual_position = inv.net_size.abs() > 1e-12,
+                                hourly_pnl = latest_equity - hour_start_equity,
+                                daily_pnl = latest_equity - day_start_equity,
+                                "HARD HALT triggered after cancel_all"
                             );
-                            let _ = exec.cancel_all_rest(reason).await;
                             ledger.flush_latency_quantiles();
                             return Ok(());
                         }
                         RiskVerdict::CancelAllCooldown(reason) => {
-                            if !exec.live_orders.is_empty() {
+                            if !exec.live_orders.is_empty() || exec.observed_exchange_open_orders() > 0 {
                                 let _ = exec.cancel_all_rest(reason).await;
                                 hyst = HysteresisState::default();
                             }
@@ -390,24 +646,13 @@ async fn main() -> Result<()> {
                             }
                             QuoteMode::ForceReduceOnly
                         }
-                        RiskVerdict::Allow => {
-                            if in_flatten_mode {
-                                let mid = book.top_of_book().map(|t| t.mid_px).unwrap_or(0.0);
-                                tracing::info!(
-                                    symbol = %cfg.exchange.symbol,
-                                    net_size = inv.net_size,
-                                    mid,
-                                    notional_usd = (inv.net_size * mid).abs(),
-                                    hard_cap_usd = cfg.inventory.hard_cap_usd,
-                                    soft_cap_usd = cfg.inventory.hard_cap_usd * cfg.inventory.soft_cap_ratio,
-                                    "inventory recovered below soft_cap_ratio; resuming normal two-sided quoting"
-                                );
-                                in_flatten_mode = false;
-                                hyst = HysteresisState::default();
-                            }
-                            QuoteMode::Normal
-                        }
+                        RiskVerdict::Allow => QuoteMode::Normal,
                     };
+
+                    // 最终防线：未同步或超挂单上限时禁止继续报价
+                    if !exec.can_submit_new_quotes() {
+                        continue;
+                    }
 
                     let Some(tob) = book.top_of_book() else { continue };
                     let (decision, next_hyst) = compute_quotes(
@@ -547,16 +792,92 @@ fn sync_inventory(
     );
 }
 
+fn apply_ws_order_update(
+    ou_val: &Value,
+    symbol: &str,
+    exec: &mut BulkExecutor,
+) {
+    match serde_json::from_value::<WsOrderUpdate>(ou_val.clone()) {
+        Ok(ou) => {
+            if ou.sym == symbol {
+                if ou.is_terminal() {
+                    exec.live_orders.remove(&ou.oid);
+                } else {
+                    exec.live_orders.insert(
+                        ou.oid.clone(),
+                        LiveOrder {
+                            oid: ou.oid,
+                            is_buy: !ou.sz.is_sell(),
+                            price: ou.px,
+                            remaining_abs_sz: ou.sz.abs(),
+                        },
+                    );
+                }
+            }
+        }
+        Err(e) => {
+            exec.mark_orders_unsynced("ws_order_update_parse_error");
+            tracing::warn!(
+                error = %e,
+                summary = %summarize_response_redacted(ou_val),
+                "failed to parse WS orderUpdate; marking orders_unsynced"
+            );
+        }
+    }
+}
+
+fn apply_ws_fill(
+    fill_val: &Value,
+    symbol: &str,
+    now: Instant,
+    book: &LocalOrderBook,
+    inv: &mut InventoryState,
+    ledger: &mut DualLedger,
+) {
+    match serde_json::from_value::<WsFill>(fill_val.clone()) {
+        Ok(fill) => {
+            if fill.symbol == symbol {
+                let mid = book.top_of_book().map(|t| t.mid_px).unwrap_or(fill.price);
+                if ledger.on_fill(&fill, mid, now) {
+                    let delta = if fill.is_buy {
+                        fill.size.abs()
+                    } else {
+                        -fill.size.abs()
+                    };
+                    let prev = inv.net_size;
+                    inv.net_size += delta;
+                    inv.snapshot_synced = false;
+                    if inv.net_size > 0.0 && prev <= 0.0 {
+                        inv.long_held_since_ns = Some(now_unix_ns());
+                    } else if inv.net_size <= 0.0 {
+                        inv.long_held_since_ns = None;
+                    }
+                }
+            }
+        }
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                summary = %summarize_response_redacted(fill_val),
+                "failed to parse WS fill"
+            );
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_ws_message(
     v: &Value,
     symbol: &str,
     now: Instant,
+    snapshot_jump_limit_usd: f64,
+    hard_cap_threshold_usd: f64,
     book: &mut LocalOrderBook,
     exec: &mut BulkExecutor,
     inv: &mut InventoryState,
     ledger: &mut DualLedger,
     got_account_snapshot: &mut bool,
+    pending_jump_reconcile: &mut bool,
     latest_equity: &mut f64,
 ) {
     let ty = v.get("type").and_then(Value::as_str).unwrap_or("");
@@ -595,69 +916,317 @@ fn handle_ws_message(
         }
         "account" => {
             let Some(d) = data else { return };
+            let mut handled = false;
 
-            // 1. accountSnapshot（与 fullAccount 字段一致，外壳可能嵌套在 accountSnapshot 下）
-            if let Some(snap) = d.get("accountSnapshot") {
-                if let Ok(acct) = serde_json::from_value::<FullAccountData>(snap.clone()) {
-                    exec.reconcile_open_orders(&acct);
-                    sync_inventory(symbol, &acct, inv, "ws_account_snapshot");
-                    *latest_equity = acct.margin.total_margin;
-                    *got_account_snapshot = true;
-                }
-            } else if d.get("margin").is_some() && d.get("positions").is_some() {
-                if let Ok(acct) = serde_json::from_value::<FullAccountData>(d.clone()) {
-                    exec.reconcile_open_orders(&acct);
-                    sync_inventory(symbol, &acct, inv, "ws_account_snapshot");
-                    *latest_equity = acct.margin.total_margin;
-                    *got_account_snapshot = true;
-                }
-            }
+            // 1. accountSnapshot（拆开仓位同步与活单缓存：严禁在此调用 reconcile_open_orders！）
+            let snap_opt = d
+                .get("accountSnapshot")
+                .or_else(|| (d.get("margin").is_some() && d.get("positions").is_some()).then_some(d));
 
-            // 2. orderUpdate（短键、oid、带符号 origSz/sz、非负 fillSz）
-            if let Some(ou_val) = d.get("orderUpdate") {
-                if let Ok(ou) = serde_json::from_value::<WsOrderUpdate>(ou_val.clone()) {
-                    if ou.sym == symbol {
-                        if ou.is_terminal() {
-                            exec.live_orders.remove(&ou.oid);
-                        } else {
-                            exec.live_orders.insert(
-                                ou.oid.clone(),
-                                LiveOrder {
-                                    oid: ou.oid,
-                                    is_buy: !ou.sz.is_sell(),
-                                    price: ou.px,
-                                    remaining_abs_sz: ou.sz.abs(),
-                                },
-                            );
-                        }
-                    }
-                }
-            }
+            if let Some(snap) = snap_opt {
+                handled = true;
+                match serde_json::from_value::<FullAccountData>(snap.clone()) {
+                    Ok(acct) => {
+                        let had_prior_snapshot = *got_account_snapshot;
+                        let prev_net = inv.net_size;
 
-            // 3. fill（全称键、orderId、tradeId 幂等去重；仅对首次成交累加库存）
-            if let Some(fill_val) = d.get("fill") {
-                if let Ok(fill) = serde_json::from_value::<WsFill>(fill_val.clone()) {
-                    if fill.symbol == symbol {
-                        let mid = book.top_of_book().map(|t| t.mid_px).unwrap_or(fill.price);
-                        if ledger.on_fill(&fill, mid, now) {
-                            let delta = if fill.is_buy {
-                                fill.size.abs()
-                            } else {
-                                -fill.size.abs()
-                            };
-                            let prev = inv.net_size;
-                            inv.net_size += delta;
-                            inv.snapshot_synced = false;
-                            if inv.net_size > 0.0 && prev <= 0.0 {
-                                inv.long_held_since_ns = Some(now_unix_ns());
-                            } else if inv.net_size <= 0.0 {
-                                inv.long_held_since_ns = None;
+                        // 只读观测 WS openOrders，绝不 clear 本地 live_orders
+                        exec.observe_ws_open_orders(&acct);
+                        sync_inventory(symbol, &acct, inv, "ws_account_snapshot");
+                        *latest_equity = acct.margin.total_margin;
+                        *got_account_snapshot = true;
+
+                        // 单次快照名义额跳变检测（超过 3*level_notional*levels 或直接穿越硬上限触发线）
+                        if had_prior_snapshot {
+                            if let Some(tob) = book.top_of_book() {
+                                let prev_notional = (prev_net * tob.mid_px).abs();
+                                let new_notional = (inv.net_size * tob.mid_px).abs();
+                                let delta_notional = ((inv.net_size - prev_net) * tob.mid_px).abs();
+                                if delta_notional > snapshot_jump_limit_usd
+                                    || (prev_notional <= hard_cap_threshold_usd
+                                        && new_notional > hard_cap_threshold_usd)
+                                {
+                                    tracing::warn!(
+                                        symbol,
+                                        prev_net_size = prev_net,
+                                        new_net_size = inv.net_size,
+                                        delta_notional_usd = delta_notional,
+                                        new_notional_usd = new_notional,
+                                        jump_limit_usd = snapshot_jump_limit_usd,
+                                        threshold_usd = hard_cap_threshold_usd,
+                                        "large single-snapshot notional jump detected; scheduling cancel_all + REST reconcile"
+                                    );
+                                    *pending_jump_reconcile = true;
+                                    exec.mark_orders_unsynced("ws_snapshot_notional_jump");
+                                }
                             }
                         }
                     }
+                    Err(e) => {
+                        tracing::warn!(
+                            error = %e,
+                            summary = %summarize_response_redacted(snap),
+                            "failed to parse WS accountSnapshot"
+                        );
+                    }
                 }
+            }
+
+            // 2. orderUpdate（单条或数组，解析失败必打 warn 并标 unsynced，禁止静默丢弃）
+            if let Some(ou_val) = d.get("orderUpdate") {
+                handled = true;
+                apply_ws_order_update(ou_val, symbol, exec);
+            }
+            if let Some(arr) = d.get("orderUpdates").and_then(Value::as_array) {
+                handled = true;
+                for item in arr {
+                    apply_ws_order_update(item, symbol, exec);
+                }
+            }
+
+            // 3. fill（单条或数组，解析失败必打 warn，禁止静默丢弃）
+            if let Some(fill_val) = d.get("fill") {
+                handled = true;
+                apply_ws_fill(fill_val, symbol, now, book, inv, ledger);
+            }
+            if let Some(arr) = d.get("fills").and_then(Value::as_array) {
+                handled = true;
+                for item in arr {
+                    apply_ws_fill(item, symbol, now, book, inv, ledger);
+                }
+            }
+
+            if !handled {
+                tracing::warn!(
+                    summary = %summarize_response_redacted(d),
+                    "unhandled WS account payload (neither snapshot, orderUpdate nor fill)"
+                );
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{ExchangeConfig, InventoryConfig, RiskConfig};
+    use crate::protocol::types::{
+        AccountMargin, AccountOpenOrder, AccountPosition, RawBookLevel, SignedQty,
+    };
+
+    fn test_components() -> (BulkExecutor, RiskGuard, LocalOrderBook, Instant) {
+        let ex_cfg = ExchangeConfig {
+            symbol: "US500-USD".into(),
+            rest_base_url: "http://127.0.0.1:9".into(),
+            ws_url: "ws://127.0.0.1:9".into(),
+            enable_hl_ref: false,
+            hl_ws_url: "ws://127.0.0.1:9".into(),
+            hl_ref_coin: "xyz:SP500".into(),
+        };
+        let risk_cfg = RiskConfig {
+            hourly_loss_limit_usd: 10.0,
+            daily_loss_limit_usd: 20.0,
+            ws_stale_timeout_ms: 1500,
+            vol_jump_window_ms: 1000,
+            vol_jump_halt_bps: 5.0,
+            vol_jump_cooldown_secs: 15,
+            ref_basis_ema_secs: 60.0,
+            ref_basis_dev_halt_bps: 5.0,
+            flatten_timeout_secs: 120,
+            flatten_log_interval_secs: 30,
+            max_plausible_notional_to_equity_ratio: 5.0,
+            max_open_orders: None,
+            quote_actions_per_sec: 3.0,
+            quote_burst: 10.0,
+            cancel_reserve_actions_per_sec: 1.0,
+            cancel_reserve_burst: 16.0,
+        };
+        let inv_cfg = InventoryConfig {
+            hard_cap_usd: 250.0,
+            hard_cap_buffer_ratio: 1.15,
+            soft_cap_ratio: 0.70,
+            base_skew_bps_at_full: 0.80,
+            flatten_extra_skew_bps: 0.30,
+            long_aging_start_secs: 900,
+            long_aging_skew_bps_per_min: 0.04,
+            long_aging_max_extra_skew_bps: 1.20,
+        };
+        let creds = Credentials {
+            account_pubkey: "TestAccountPubkey".into(),
+            signer_secret_b58: "TestSecretKey".into(),
+        };
+        let signer = Arc::new(BulkSigner::new(&creds).unwrap());
+        let exec = BulkExecutor::new(&ex_cfg, &risk_cfg, 4, signer).unwrap();
+        let mut guard = RiskGuard::new(risk_cfg, inv_cfg);
+        guard.set_account_reconciled(true);
+
+        let now = Instant::now();
+        let mut book = LocalOrderBook::new();
+        book.apply_snapshot(
+            &BookPayload {
+                symbol: Some("US500-USD".into()),
+                timestamp: 1000,
+                levels: [
+                    vec![RawBookLevel::Arr(7350.0, 5.0)],
+                    vec![RawBookLevel::Arr(7350.5, 5.0)],
+                ],
+            },
+            now,
+        );
+        (exec, guard, book, now)
+    }
+
+    fn mk_rest_acct(pos_sz: f64, margin_notional: f64, open_order_count: usize) -> FullAccountData {
+        let open_orders = (0..open_order_count)
+            .map(|i| AccountOpenOrder {
+                symbol: "US500-USD".into(),
+                order_id: format!("oid_{i}"),
+                price: 7350.0,
+                original_size: SignedQty(0.01),
+                size: SignedQty(0.01),
+                filled_size: 0.0,
+                order_type: Some("limit".into()),
+                tif: Some("ALO".into()),
+                status: Some("working".into()),
+                iso: false,
+                iso_pubkey: None,
+            })
+            .collect();
+        let positions = if pos_sz.abs() > 1e-12 {
+            vec![AccountPosition {
+                symbol: "US500-USD".into(),
+                size: SignedQty(pos_sz),
+                price: 7350.0,
+                iso: false,
+                iso_pubkey: None,
+            }]
+        } else {
+            vec![]
+        };
+        FullAccountData {
+            kind: Some("MasterEOA".into()),
+            margin: AccountMargin {
+                total_margin: 400.0,
+                available_margin: 380.0,
+                transferable_balance: 380.0,
+                margin_used: 20.0,
+                notional: margin_notional,
+                ..Default::default()
+            },
+            positions,
+            open_orders,
+            leverage_settings: vec![],
+        }
+    }
+
+    #[test]
+    fn flatten_exit_defers_when_rest_reconcile_fails() {
+        let (mut exec, mut guard, book, now) = test_components();
+        let mut inv = InventoryState::default();
+        let mut equity = 400.0;
+
+        let dec = resolve_flatten_exit(
+            Err("timeout"),
+            "US500-USD",
+            now,
+            &book,
+            &RefBasisState::default(),
+            400.0,
+            400.0,
+            &mut exec,
+            &mut inv,
+            &mut guard,
+            &mut equity,
+        );
+        assert_eq!(dec, FlattenExitDecision::Defer("post_flatten_reconcile_failed"));
+    }
+
+    #[test]
+    fn flatten_exit_blocks_when_exchange_still_over_cap_or_over_soft_cap() {
+        let (mut exec, mut guard, book, now) = test_components();
+        let mut inv = InventoryState::default();
+        let mut equity = 400.0;
+
+        // 1. REST 对账发现挂单数 5 > cap(4) -> 阻止恢复双边
+        let over_cap_acct = mk_rest_acct(0.01, 73.5, 5);
+        let dec1 = resolve_flatten_exit(
+            Ok(&over_cap_acct),
+            "US500-USD",
+            now,
+            &book,
+            &RefBasisState::default(),
+            400.0,
+            400.0,
+            &mut exec,
+            &mut inv,
+            &mut guard,
+            &mut equity,
+        );
+        assert_eq!(
+            dec1,
+            FlattenExitDecision::Defer("post_flatten_open_orders_unhealthy")
+        );
+
+        // 2. REST 对账挂单正常(0)，但真实仓位仍超硬上限(0.040 -> ~294 USD) -> 重评为 ReduceOnlyFlatten
+        let still_heavy_acct = mk_rest_acct(0.040, 294.0, 0);
+        let dec2 = resolve_flatten_exit(
+            Ok(&still_heavy_acct),
+            "US500-USD",
+            now,
+            &book,
+            &RefBasisState::default(),
+            400.0,
+            400.0,
+            &mut exec,
+            &mut inv,
+            &mut guard,
+            &mut equity,
+        );
+        assert_eq!(
+            dec2,
+            FlattenExitDecision::Reevaluated(RiskVerdict::ReduceOnlyFlatten(
+                "inventory_hard_cap_exceeded"
+            ))
+        );
+
+        // 2b. REST 对账挂单正常(0)，真实仓位在软上限与硬上限之间(0.028 -> ~205.8 USD >= 175) -> 仍保持减仓
+        let still_above_soft_acct = mk_rest_acct(0.028, 205.8, 0);
+        let dec2b = resolve_flatten_exit(
+            Ok(&still_above_soft_acct),
+            "US500-USD",
+            now,
+            &book,
+            &RefBasisState::default(),
+            400.0,
+            400.0,
+            &mut exec,
+            &mut inv,
+            &mut guard,
+            &mut equity,
+        );
+        assert_eq!(
+            dec2b,
+            FlattenExitDecision::Reevaluated(RiskVerdict::ReduceOnlyFlatten(
+                "inventory_hard_cap_flattening"
+            ))
+        );
+
+        // 3. REST 对账确认仓位回到软上限以下(0.015 -> ~110 USD)且挂单 <= cap -> 允许恢复双边
+        let clean_acct = mk_rest_acct(0.015, 110.25, 0);
+        let dec3 = resolve_flatten_exit(
+            Ok(&clean_acct),
+            "US500-USD",
+            now,
+            &book,
+            &RefBasisState::default(),
+            400.0,
+            400.0,
+            &mut exec,
+            &mut inv,
+            &mut guard,
+            &mut equity,
+        );
+        assert_eq!(dec3, FlattenExitDecision::ResumeNormal);
     }
 }

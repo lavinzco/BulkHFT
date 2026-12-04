@@ -62,6 +62,8 @@ flatten_timeout_secs = 120
 flatten_log_interval_secs = 30
 # 库存合理性校验：名义额超过账户权益的该倍数直接 HardHalt，防止解析错误反向大额平仓
 max_plausible_notional_to_equity_ratio = 5.0
+# 开仓挂单数硬上限（可选；省略时默认按 2 * levels_per_side + 2 推导，当前 levels_per_side=1 时为 4）
+# max_open_orders = 4
 # 双轨令牌桶（总写预算严格 <= 4.0 actions/s，预留 1.0/s 专供风控撤单）
 quote_actions_per_sec = 3.0
 quote_burst = 10.0

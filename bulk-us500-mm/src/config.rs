@@ -84,6 +84,9 @@ pub struct RiskConfig {
     pub flatten_log_interval_secs: u64,
     #[serde(default = "default_max_plausible_notional_to_equity_ratio")]
     pub max_plausible_notional_to_equity_ratio: f64,
+    /// 可选开仓挂单硬上限；省略时按 2 * levels_per_side + 2 推导（levels_per_side=1 时为 4）
+    #[serde(default)]
+    pub max_open_orders: Option<usize>,
     pub quote_actions_per_sec: f64,
     pub quote_burst: f64,
     pub cancel_reserve_actions_per_sec: f64,
@@ -115,6 +118,13 @@ impl std::fmt::Debug for Credentials {
 }
 
 impl AppConfig {
+    /// 挂单数硬上限：默认 2 * levels_per_side + 2（levels_per_side = 1 时为 4）
+    pub fn effective_max_open_orders(&self) -> usize {
+        self.risk
+            .max_open_orders
+            .unwrap_or(2 * self.quote.levels_per_side + 2)
+    }
+
     pub fn load(path: &Path) -> Result<Self> {
         let raw = std::fs::read_to_string(path)
             .with_context(|| format!("failed to read config file: {}", path.display()))?;
@@ -143,6 +153,12 @@ impl AppConfig {
             cfg.risk.max_plausible_notional_to_equity_ratio > 0.0,
             "max_plausible_notional_to_equity_ratio must be > 0"
         );
+        if let Some(cap) = cfg.risk.max_open_orders {
+            anyhow::ensure!(
+                cap >= 2 * cfg.quote.levels_per_side,
+                "max_open_orders must be >= 2 * levels_per_side"
+            );
+        }
         Ok(cfg)
     }
 }
@@ -157,5 +173,25 @@ impl Credentials {
             account_pubkey: account_pubkey.trim().to_string(),
             signer_secret_b58: signer_secret_b58.trim().to_string(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn effective_max_open_orders_derives_from_levels_per_side() {
+        let raw = include_str!("../config.example.toml");
+        let cfg: AppConfig = toml::from_str(raw).unwrap();
+        assert_eq!(cfg.quote.levels_per_side, 1);
+        assert_eq!(cfg.effective_max_open_orders(), 4);
+
+        let mut cfg2 = cfg.clone();
+        cfg2.quote.levels_per_side = 2;
+        assert_eq!(cfg2.effective_max_open_orders(), 6);
+
+        cfg2.risk.max_open_orders = Some(8);
+        assert_eq!(cfg2.effective_max_open_orders(), 8);
     }
 }
