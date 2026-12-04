@@ -1,0 +1,195 @@
+use crate::protocol::types::WsFill;
+use anyhow::Result;
+use chrono::Utc;
+use serde::Serialize;
+use std::collections::{HashSet, VecDeque};
+use std::fs::{create_dir_all, OpenOptions};
+use std::io::Write;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone)]
+struct PendingMarkout {
+    trade_id: String,
+    is_buy: bool,
+    fill_px: f64,
+    horizon_secs: u64,
+    due_at: Instant,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "event")]
+enum LedgerEvent<'a> {
+    Fill {
+        ts_utc: String,
+        trade_id: &'a str,
+        order_id: &'a str,
+        symbol: &'a str,
+        is_buy: bool,
+        maker: bool,
+        price: f64,
+        size: f64,
+        mid_at_fill: f64,
+        /// 纯交易账本：相对成交瞬时中价的静态点差捕获（bps）
+        spread_capture_bps: f64,
+        exchange_fee_usd: f64,
+        /// 独立激励账本：预估返佣（绝不计入纯交易 PnL）
+        est_rebate_usd: f64,
+    },
+    Markout {
+        ts_utc: String,
+        trade_id: &'a str,
+        horizon_secs: u64,
+        fill_px: f64,
+        ref_mid: f64,
+        /// 正值表示成交后价格朝有利方向走；负值表示被毒流逆向选择
+        markout_bps: f64,
+    },
+    LatencySnapshot {
+        ts_utc: String,
+        samples: usize,
+        p50_ms: f64,
+        p95_ms: f64,
+        p99_ms: f64,
+    },
+}
+
+pub struct DualLedger {
+    log_path: PathBuf,
+    est_rebate_bps: f64,
+    seen_trade_ids: HashSet<String>,
+    pending_markouts: VecDeque<PendingMarkout>,
+    rtt_samples_ms: Vec<f64>,
+    pub pure_trading_fee_usd: f64,
+    pub pure_funding_usd: f64,
+    pub est_rebate_total_usd: f64,
+}
+
+impl DualLedger {
+    pub fn new(ledger_dir: &str, est_rebate_bps: f64) -> Result<Self> {
+        create_dir_all(ledger_dir)?;
+        let fname = format!("bulk_us500_{}.jsonl", Utc::now().format("%Y%m%d"));
+        Ok(Self {
+            log_path: PathBuf::from(ledger_dir).join(fname),
+            est_rebate_bps,
+            seen_trade_ids: HashSet::new(),
+            pending_markouts: VecDeque::new(),
+            rtt_samples_ms: Vec::with_capacity(512),
+            pure_trading_fee_usd: 0.0,
+            pure_funding_usd: 0.0,
+            est_rebate_total_usd: 0.0,
+        })
+    }
+
+    pub fn record_rtt(&mut self, rtt_ms: f64) {
+        self.rtt_samples_ms.push(rtt_ms);
+        if self.rtt_samples_ms.len() >= 100 {
+            self.flush_latency_quantiles();
+        }
+    }
+
+    /// 幂等记录成交（以 tradeId = slot:seq 去重）并排期 1s / 5s / 30s Markout 采样
+    pub fn on_fill(&mut self, fill: &WsFill, current_mid: f64, now: Instant) {
+        if !self.seen_trade_ids.insert(fill.trade_id.clone()) {
+            return;
+        }
+
+        let dir = if fill.is_buy { 1.0 } else { -1.0 };
+        let spread_capture_bps = if current_mid > 0.0 {
+            dir * ((current_mid - fill.price) / current_mid) * 10_000.0
+        } else {
+            0.0
+        };
+        let notional = fill.price * fill.size.abs();
+        let est_rebate_usd = if fill.maker {
+            notional * (self.est_rebate_bps / 10_000.0)
+        } else {
+            0.0
+        };
+
+        self.pure_trading_fee_usd += fill.fee;
+        self.est_rebate_total_usd += est_rebate_usd;
+
+        self.write_line(&LedgerEvent::Fill {
+            ts_utc: Utc::now().to_rfc3339(),
+            trade_id: &fill.trade_id,
+            order_id: &fill.order_id,
+            symbol: &fill.symbol,
+            is_buy: fill.is_buy,
+            maker: fill.maker,
+            price: fill.price,
+            size: fill.size,
+            mid_at_fill: current_mid,
+            spread_capture_bps,
+            exchange_fee_usd: fill.fee,
+            est_rebate_usd,
+        });
+
+        for &h in &[1_u64, 5, 30] {
+            self.pending_markouts.push_back(PendingMarkout {
+                trade_id: fill.trade_id.clone(),
+                is_buy: fill.is_buy,
+                fill_px: fill.price,
+                horizon_secs: h,
+                due_at: now + Duration::from_secs(h),
+            });
+        }
+    }
+
+    pub fn poll_markouts(&mut self, now: Instant, current_mid: f64) {
+        if current_mid <= 0.0 {
+            return;
+        }
+        let mut remaining = VecDeque::with_capacity(self.pending_markouts.len());
+        while let Some(item) = self.pending_markouts.pop_front() {
+            if now >= item.due_at {
+                let dir = if item.is_buy { 1.0 } else { -1.0 };
+                let markout_bps = dir * ((current_mid - item.fill_px) / item.fill_px) * 10_000.0;
+                self.write_line(&LedgerEvent::Markout {
+                    ts_utc: Utc::now().to_rfc3339(),
+                    trade_id: &item.trade_id,
+                    horizon_secs: item.horizon_secs,
+                    fill_px: item.fill_px,
+                    ref_mid: current_mid,
+                    markout_bps,
+                });
+            } else {
+                remaining.push_back(item);
+            }
+        }
+        self.pending_markouts = remaining;
+    }
+
+    pub fn flush_latency_quantiles(&mut self) {
+        if self.rtt_samples_ms.is_empty() {
+            return;
+        }
+        self.rtt_samples_ms
+            .sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let n = self.rtt_samples_ms.len();
+        let q = |p: f64| -> f64 {
+            let idx = ((p * (n as f64 - 1.0)).round() as usize).min(n - 1);
+            self.rtt_samples_ms[idx]
+        };
+        self.write_line(&LedgerEvent::LatencySnapshot {
+            ts_utc: Utc::now().to_rfc3339(),
+            samples: n,
+            p50_ms: q(0.50),
+            p95_ms: q(0.95),
+            p99_ms: q(0.99),
+        });
+        self.rtt_samples_ms.clear();
+    }
+
+    fn write_line<T: Serialize>(&self, ev: &T) {
+        if let Ok(mut f) = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.log_path)
+        {
+            if let Ok(line) = serde_json::to_string(ev) {
+                let _ = writeln!(f, "{}", line);
+            }
+        }
+    }
+}

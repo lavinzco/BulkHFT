@@ -1,0 +1,255 @@
+use crate::protocol::types::BookPayload;
+use std::collections::{BTreeMap, VecDeque};
+use std::time::{Duration, Instant};
+
+/// 使用 1e8 定点整数作为 BTreeMap 键，与 BULK 内部定点一致且彻底杜绝浮点精度键碰撞
+const PX_SCALE: f64 = 1e8;
+
+#[inline]
+pub fn to_px_key(px: f64) -> i64 {
+    (px * PX_SCALE).round() as i64
+}
+
+#[inline]
+pub fn from_px_key(k: i64) -> f64 {
+    (k as f64) / PX_SCALE
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct TopOfBook {
+    pub bid_px: f64,
+    pub bid_sz: f64,
+    pub ask_px: f64,
+    pub ask_sz: f64,
+    pub mid_px: f64,
+    pub spread_bps: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct LocalOrderBook {
+    bids: BTreeMap<i64, f64>,
+    asks: BTreeMap<i64, f64>,
+    initialized: bool,
+    last_ex_ns: u64,
+    last_snap_ex_ns: u64,
+    has_delta_since_snap: bool,
+    last_ws_recv: Option<Instant>,
+    /// 滚动中价窗口，用于检测短时价格剧烈跳动
+    mid_history: VecDeque<(Instant, f64)>,
+}
+
+impl LocalOrderBook {
+    pub fn new() -> Self {
+        Self {
+            bids: BTreeMap::new(),
+            asks: BTreeMap::new(),
+            initialized: false,
+            last_ex_ns: 0,
+            last_snap_ex_ns: 0,
+            has_delta_since_snap: false,
+            last_ws_recv: None,
+            mid_history: VecDeque::with_capacity(256),
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.bids.clear();
+        self.asks.clear();
+        self.initialized = false;
+        self.last_ex_ns = 0;
+        self.last_snap_ex_ns = 0;
+        self.has_delta_since_snap = false;
+        self.last_ws_recv = None;
+        self.mid_history.clear();
+    }
+
+    /// 任何 BULK WS 有效帧到达时刷新本地接收心跳（不依赖 exchange_ts）
+    pub fn mark_ws_heartbeat(&mut self, now: Instant) {
+        self.last_ws_recv = Some(now);
+    }
+
+    /// l2Snapshot 自愈覆盖逻辑
+    /// 返回 true 表示执行了全量覆盖，false 表示安全跳过
+    pub fn apply_snapshot(&mut self, payload: &BookPayload, now: Instant) -> bool {
+        self.last_ws_recv = Some(now);
+        let snap_ex = payload.timestamp;
+
+        // 1. 严格乱序旧帧：跳过
+        if self.initialized && snap_ex < self.last_ex_ns {
+            return false;
+        }
+        // 2. 纯冻结重复帧（期间无任何 delta 且时间戳与上次快照相同）：跳过
+        if self.initialized && snap_ex == self.last_snap_ex_ns && !self.has_delta_since_snap {
+            return false;
+        }
+
+        // 3. 首次初始化，或期间收到过任意 l2Delta 且 snap_ex >= last_ex：全量自愈覆盖
+        self.bids.clear();
+        self.asks.clear();
+        for lvl in &payload.levels[0] {
+            let (px, sz) = lvl.px_sz();
+            if px > 0.0 && sz > 0.0 {
+                self.bids.insert(to_px_key(px), sz);
+            }
+        }
+        for lvl in &payload.levels[1] {
+            let (px, sz) = lvl.px_sz();
+            if px > 0.0 && sz > 0.0 {
+                self.asks.insert(to_px_key(px), sz);
+            }
+        }
+
+        self.initialized = true;
+        self.last_snap_ex_ns = snap_ex;
+        self.last_ex_ns = self.last_ex_ns.max(snap_ex);
+        self.has_delta_since_snap = false;
+        self.record_mid(now);
+        true
+    }
+
+    /// l2Delta 增量更新
+    pub fn apply_delta(&mut self, payload: &BookPayload, now: Instant) {
+        self.last_ws_recv = Some(now);
+        if !self.initialized {
+            return;
+        }
+        if payload.timestamp < self.last_ex_ns {
+            return;
+        }
+        for lvl in &payload.levels[0] {
+            let (px, sz) = lvl.px_sz();
+            let k = to_px_key(px);
+            if sz <= 0.0 {
+                self.bids.remove(&k);
+            } else {
+                self.bids.insert(k, sz);
+            }
+        }
+        for lvl in &payload.levels[1] {
+            let (px, sz) = lvl.px_sz();
+            let k = to_px_key(px);
+            if sz <= 0.0 {
+                self.asks.remove(&k);
+            } else {
+                self.asks.insert(k, sz);
+            }
+        }
+
+        self.last_ex_ns = self.last_ex_ns.max(payload.timestamp);
+        self.has_delta_since_snap = true;
+        self.record_mid(now);
+    }
+
+    fn record_mid(&mut self, now: Instant) {
+        if let Some(tob) = self.top_of_book() {
+            self.mid_history.push_back((now, tob.mid_px));
+            let cutoff = now.checked_sub(Duration::from_secs(5)).unwrap_or(now);
+            while let Some((ts, _)) = self.mid_history.front() {
+                if *ts < cutoff {
+                    self.mid_history.pop_front();
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+
+    pub fn is_initialized(&self) -> bool {
+        self.initialized
+    }
+
+    pub fn is_stale(&self, now: Instant, max_age: Duration) -> bool {
+        match self.last_ws_recv {
+            Some(ts) => now.saturating_duration_since(ts) > max_age,
+            None => true,
+        }
+    }
+
+    /// 若为空盘或交叉盘（best_bid >= best_ask），返回 None
+    pub fn top_of_book(&self) -> Option<TopOfBook> {
+        if !self.initialized {
+            return None;
+        }
+        let (&best_bid_k, &bid_sz) = self.bids.iter().next_back()?;
+        let (&best_ask_k, &ask_sz) = self.asks.iter().next()?;
+        if best_bid_k >= best_ask_k {
+            return None;
+        }
+        let bid_px = from_px_key(best_bid_k);
+        let ask_px = from_px_key(best_ask_k);
+        let mid_px = 0.5 * (bid_px + ask_px);
+        let spread_bps = ((ask_px - bid_px) / mid_px) * 10_000.0;
+        Some(TopOfBook {
+            bid_px,
+            bid_sz,
+            ask_px,
+            ask_sz,
+            mid_px,
+            spread_bps,
+        })
+    }
+
+    /// 计算最近 window 内的最大中价振幅（bps）
+    pub fn max_jump_bps(&self, now: Instant, window: Duration) -> f64 {
+        let cutoff = now.checked_sub(window).unwrap_or(now);
+        let mut min_px = f64::INFINITY;
+        let mut max_px = 0.0_f64;
+        for &(ts, mid) in self.mid_history.iter().rev() {
+            if ts < cutoff {
+                break;
+            }
+            if mid < min_px {
+                min_px = mid;
+            }
+            if mid > max_px {
+                max_px = mid;
+            }
+        }
+        if !min_px.is_finite() || min_px <= 0.0 || max_px <= min_px {
+            return 0.0;
+        }
+        ((max_px - min_px) / min_px) * 10_000.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::types::RawBookLevel;
+
+    fn snap(ts: u64, bid: f64, ask: f64) -> BookPayload {
+        BookPayload {
+            symbol: Some("US500-USD".into()),
+            timestamp: ts,
+            levels: [
+                vec![RawBookLevel::Arr(bid, 1.0)],
+                vec![RawBookLevel::Arr(ask, 1.0)],
+            ],
+        }
+    }
+
+    #[test]
+    fn snapshot_heals_ghost_order_when_timestamp_equals_last_delta() {
+        let mut ob = LocalOrderBook::new();
+        let t0 = Instant::now();
+        assert!(ob.apply_snapshot(&snap(100, 7350.0, 7351.0), t0));
+
+        // 收到一条时间戳=200的 delta 插入一个幽灵顶档 7350.5
+        ob.apply_delta(
+            &BookPayload {
+                symbol: Some("US500-USD".into()),
+                timestamp: 200,
+                levels: [vec![RawBookLevel::Arr(7350.5, 2.0)], vec![]],
+            },
+            t0 + Duration::from_millis(5),
+        );
+        assert!((ob.top_of_book().unwrap().bid_px - 7350.5).abs() < 1e-6);
+
+        // BULK 权威快照复用了 timestamp=200，其中 7350.5 已撤单，必须全量覆盖自愈
+        assert!(ob.apply_snapshot(&snap(200, 7350.0, 7351.0), t0 + Duration::from_millis(50)));
+        assert!((ob.top_of_book().unwrap().bid_px - 7350.0).abs() < 1e-6);
+
+        // 之后再收到相同 timestamp=200 且期间无 delta 的冻结重复帧，应安全跳过
+        assert!(!ob.apply_snapshot(&snap(200, 7350.0, 7351.0), t0 + Duration::from_millis(250)));
+    }
+}
