@@ -74,3 +74,16 @@ cancel_reserve_burst = 16.0
 ledger_dir = "logs"
 # 独立激励账本参数（仅作分开记录，绝不混入纯交易 PnL）
 est_maker_rebate_bps = 0.5
+
+[session]
+# 可选交易时段门控（默认 false，完全兼容旧 config.toml；开启后仅在窗口外暂停开新仓，仍允许 reduce_only 减仓）
+enabled = false
+# 时区支持："us_eastern"（美东自动夏令时 EST/EDT）、"est"（固定 UTC-5）、"utc"（固定 UTC+0）
+timezone = "us_eastern"
+# 为 false 时自动避开配置时区下的周六/周日休市薄盘
+allow_weekends = false
+# 允许新建仓的半开区间 [start, end)，格式 "HH:MM-HH:MM"（支持跨午夜；留空表示允许非周末全天）
+# 示例：美东正股核心时段，避开最毒的 15:00-16:00 尾盘（上海 04:00-05:00）
+allowed_windows = ["09:30-15:00"]
+# 可选黑名单窗口（优先级高于 allowed_windows），适合避开宏观数据或尾盘
+blocked_windows = ["15:00-16:00"]

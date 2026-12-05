@@ -30,8 +30,12 @@ enum LedgerEvent<'a> {
         price: f64,
         size: f64,
         mid_at_fill: f64,
-        /// 纯交易账本：相对成交瞬时中价的静态点差捕获（bps）
+        /// 下单报价瞬间的本地盘口中价（消除 l2Delta 抢跑 fill 导致的 SC=0.00 竞态偏差）
+        mid_at_quote: Option<f64>,
+        /// 纯交易账本：相对成交瞬时中价的静态点差捕获（bps，保持旧字段口径兼容）
         spread_capture_bps: f64,
+        /// 相对挂单报价时中价的原始静态点差捕获（bps）
+        quote_spread_capture_bps: Option<f64>,
         exchange_fee_usd: f64,
         /// 独立激励账本：预估返佣（绝不计入纯交易 PnL）
         est_rebate_usd: f64,
@@ -90,7 +94,13 @@ impl DualLedger {
 
     /// 幂等记录成交（以 tradeId = slot:seq 去重）并排期 1s / 5s / 30s Markout 采样。
     /// 返回 true 表示首次收到该成交，false 表示重复推送（调用方不得重复累加库存）。
-    pub fn on_fill(&mut self, fill: &WsFill, current_mid: f64, now: Instant) -> bool {
+    pub fn on_fill(
+        &mut self,
+        fill: &WsFill,
+        current_mid: f64,
+        mid_at_quote: Option<f64>,
+        now: Instant,
+    ) -> bool {
         if !self.seen_trade_ids.insert(fill.trade_id.clone()) {
             return false;
         }
@@ -101,6 +111,9 @@ impl DualLedger {
         } else {
             0.0
         };
+        let valid_mid_at_quote = mid_at_quote.filter(|m| m.is_finite() && *m > 0.0);
+        let quote_spread_capture_bps =
+            valid_mid_at_quote.map(|mq| dir * ((mq - fill.price) / mq) * 10_000.0);
         let notional = fill.price * fill.size.abs();
         let est_rebate_usd = if fill.maker {
             notional * (self.est_rebate_bps / 10_000.0)
@@ -121,7 +134,9 @@ impl DualLedger {
             price: fill.price,
             size: fill.size,
             mid_at_fill: current_mid,
+            mid_at_quote: valid_mid_at_quote,
             spread_capture_bps,
+            quote_spread_capture_bps,
             exchange_fee_usd: fill.fee,
             est_rebate_usd,
         });
@@ -193,5 +208,48 @@ impl DualLedger {
                 let _ = writeln!(f, "{}", line);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::Value;
+
+    #[test]
+    fn fill_records_mid_at_quote_and_quote_spread_capture_bps() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "bulk_us500_ledger_mid_quote_{}",
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let mut ledger = DualLedger::new(tmp_dir.to_str().unwrap(), 0.5).unwrap();
+        let fill = WsFill {
+            trade_id: "1017846864:5".into(),
+            symbol: "US500-USD".into(),
+            order_id: "oid_quote_mid".into(),
+            price: 7350.0,
+            size: 0.008,
+            fee: 0.0,
+            is_buy: true,
+            reason_code: None,
+            counterparty_hint: None,
+            timestamp: 1796389105048040133_u64,
+            maker: true,
+            iso: Some(false),
+            iso_pubkey: None,
+        };
+        // 模拟 l2Delta 抢跑导致成交瞬间 mid_at_fill 已跌至 7350.0 (SC=0.0)，但挂单时 mid_at_quote 为 7350.30
+        assert!(ledger.on_fill(&fill, 7350.0, Some(7350.30), Instant::now()));
+
+        let content = std::fs::read_to_string(&ledger.log_path).unwrap();
+        let line = content.lines().next().unwrap();
+        let v: Value = serde_json::from_str(line).unwrap();
+        assert!((v["mid_at_fill"].as_f64().unwrap() - 7350.0).abs() < 1e-9);
+        assert!((v["spread_capture_bps"].as_f64().unwrap() - 0.0).abs() < 1e-9);
+        assert!((v["mid_at_quote"].as_f64().unwrap() - 7350.30).abs() < 1e-9);
+        let qsc = v["quote_spread_capture_bps"].as_f64().unwrap();
+        assert!((qsc - (0.30 / 7350.30 * 10_000.0)).abs() < 1e-6);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }
