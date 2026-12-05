@@ -84,6 +84,7 @@ pub fn compute_quotes(
     q_cfg: &QuoteConfig,
     i_cfg: &InventoryConfig,
     mode: QuoteMode,
+    session_open: bool,
     now_ns: u64,
 ) -> (QuoteDecision, HysteresisState) {
     let mut next_hyst = hyst.clone();
@@ -93,13 +94,14 @@ pub fn compute_quotes(
 
     // 1. 决定允许挂单的方向与 reduce_only 标记
     let spread_ok = tob.spread_bps >= q_cfg.min_spread_bps;
+    let allow_new_risk = spread_ok && session_open;
     let mut allow_bid;
     let mut allow_ask;
     let mut bid_reduce_only = false;
     let mut ask_reduce_only = false;
 
     if force_flatten {
-        // 硬上限强制减仓：严禁加仓侧，忽略窄点差门控，只挂能减小 |net_size| 的一侧
+        // 硬上限强制减仓：严禁加仓侧，忽略窄点差与交易时段门控，只挂能减小 |net_size| 的一侧
         if inv.net_size > 1e-12 {
             allow_bid = false;
             allow_ask = true;
@@ -113,10 +115,10 @@ pub fn compute_quotes(
             allow_ask = false;
         }
     } else {
-        allow_bid = spread_ok;
-        allow_ask = spread_ok;
+        allow_bid = allow_new_risk;
+        allow_ask = allow_new_risk;
 
-        if !spread_ok {
+        if !allow_new_risk {
             if inv.net_size < -1e-12 {
                 allow_bid = true;
                 bid_reduce_only = true;
@@ -325,6 +327,12 @@ pub fn compute_quotes(
         } else {
             "hard_cap_force_reduce_only"
         }
+    } else if !session_open {
+        if inv.net_size.abs() > 1e-12 {
+            "session_gate_reduce_only"
+        } else {
+            "session_gate_paused"
+        }
     } else if !spread_ok {
         "spread_gate_reduce_only"
     } else if inv_ratio.abs() >= i_cfg.soft_cap_ratio {
@@ -442,6 +450,7 @@ mod tests {
             &q_cfg,
             &i_cfg,
             QuoteMode::Normal,
+            true,
             0,
         );
         assert!(matches!(dec.bid_action, SideAction::CancelSide));
@@ -468,6 +477,7 @@ mod tests {
             &q_cfg,
             &i_cfg,
             QuoteMode::Normal,
+            true,
             0,
         );
         assert!(matches!(d1.bid_action, SideAction::Replace(_)));
@@ -489,6 +499,7 @@ mod tests {
             &q_cfg,
             &i_cfg,
             QuoteMode::Normal,
+            true,
             0,
         );
         assert!(matches!(d2.bid_action, SideAction::Keep));
@@ -522,6 +533,7 @@ mod tests {
             &q_cfg,
             &i_cfg,
             QuoteMode::ForceReduceOnly,
+            true,
             0,
         );
         assert_eq!(dec.reason, "hard_cap_force_reduce_only");
@@ -567,6 +579,7 @@ mod tests {
             &q_cfg,
             &i_cfg,
             QuoteMode::ForceReduceOnly,
+            true,
             0,
         );
         assert!(matches!(dec.ask_action, SideAction::CancelSide));
@@ -611,6 +624,7 @@ mod tests {
             &q_cfg,
             &i_cfg,
             QuoteMode::ForceReduceOnly,
+            true,
             0,
         );
         assert_eq!(dec.reason, "hard_cap_flatten_below_min_notional");
@@ -645,10 +659,71 @@ mod tests {
             &q_cfg,
             &i_cfg,
             QuoteMode::Normal,
+            true,
             0,
         );
         assert_eq!(dec.reason, "normal_two_sided");
         assert!(matches!(dec.bid_action, SideAction::Replace(_)));
         assert!(matches!(dec.ask_action, SideAction::Replace(_)));
+    }
+
+    #[test]
+    fn session_gate_pauses_new_risk_when_flat_and_allows_reduce_only_when_holding() {
+        let (q_cfg, i_cfg, rules) = test_cfgs();
+        let tob = TopOfBook {
+            bid_px: 7350.0,
+            bid_sz: 1.0,
+            ask_px: 7350.60,
+            ask_sz: 1.0,
+            mid_px: 7350.30,
+            spread_bps: 0.816,
+        };
+
+        // 1. 窗口外且空仓 -> 双边 CancelSide，暂停开新仓
+        let (dec_flat, _) = compute_quotes(
+            &tob,
+            &RefBasisState::default(),
+            &InventoryState::default(),
+            &rules,
+            &HysteresisState::default(),
+            &q_cfg,
+            &i_cfg,
+            QuoteMode::Normal,
+            false,
+            0,
+        );
+        assert_eq!(dec_flat.reason, "session_gate_paused");
+        assert!(matches!(dec_flat.bid_action, SideAction::CancelSide));
+        assert!(matches!(dec_flat.ask_action, SideAction::CancelSide));
+
+        // 2. 窗口外但持有净多头（~$147，未触软上限）-> 仅允许卖侧 reduce_only 减仓
+        let long_inv = InventoryState {
+            net_size: 0.020,
+            avg_entry_px: 7350.0,
+            ..Default::default()
+        };
+        let (dec_long, _) = compute_quotes(
+            &tob,
+            &RefBasisState::default(),
+            &long_inv,
+            &rules,
+            &HysteresisState::default(),
+            &q_cfg,
+            &i_cfg,
+            QuoteMode::Normal,
+            false,
+            0,
+        );
+        assert_eq!(dec_long.reason, "session_gate_reduce_only");
+        assert!(matches!(dec_long.bid_action, SideAction::CancelSide));
+        match dec_long.ask_action {
+            SideAction::Replace(qs) => {
+                assert_eq!(qs.len(), 1);
+                assert!(!qs[0].is_buy);
+                assert!(qs[0].reduce_only);
+                assert!(qs[0].size <= long_inv.net_size.abs());
+            }
+            other => panic!("expected reduce_only ask Replace, got {:?}", other),
+        }
     }
 }

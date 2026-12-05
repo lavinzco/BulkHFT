@@ -1,0 +1,1082 @@
+--- a/bulk-us500-mm/config.example.toml
++++ b/bulk-us500-mm/config.example.toml
+@@ -74,3 +74,16 @@
+ ledger_dir = "logs"
+ # 独立激励账本参数（仅作分开记录，绝不混入纯交易 PnL）
+ est_maker_rebate_bps = 0.5
++
++[session]
++# 可选交易时段门控（默认 false，完全兼容旧 config.toml；开启后仅在窗口外暂停开新仓，仍允许 reduce_only 减仓）
++enabled = false
++# 时区支持："us_eastern"（美东自动夏令时 EST/EDT）、"est"（固定 UTC-5）、"utc"（固定 UTC+0）
++timezone = "us_eastern"
++# 为 false 时自动避开配置时区下的周六/周日休市薄盘
++allow_weekends = false
++# 允许新建仓的半开区间 [start, end)，格式 "HH:MM-HH:MM"（支持跨午夜；留空表示允许非周末全天）
++# 示例：美东正股核心时段，避开最毒的 15:00-16:00 尾盘（上海 04:00-05:00）
++allowed_windows = ["09:30-15:00"]
++# 可选黑名单窗口（优先级高于 allowed_windows），适合避开宏观数据或尾盘
++blocked_windows = ["15:00-16:00"]
+--- a/bulk-us500-mm/src/config.rs
++++ b/bulk-us500-mm/src/config.rs
+@@ -1,4 +1,5 @@
+-use anyhow::{Context, Result};
++use anyhow::{bail, Context, Result};
++use chrono::{DateTime, Datelike, FixedOffset, NaiveDate, Timelike, Utc, Weekday};
+ use serde::Deserialize;
+ use std::path::Path;
+ 
+@@ -29,6 +30,8 @@
+     pub inventory: InventoryConfig,
+     pub risk: RiskConfig,
+     pub telemetry: TelemetryConfig,
++    #[serde(default)]
++    pub session: SessionConfig,
+ }
+ 
+ #[derive(Debug, Clone, Deserialize)]
+@@ -99,6 +102,174 @@
+     pub est_maker_rebate_bps: f64,
+ }
+ 
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
++#[serde(rename_all = "snake_case")]
++pub enum SessionTimezone {
++    /// 纯 UTC (+00:00)
++    Utc,
++    /// 固定 EST (UTC-5，不随夏令时切换)
++    Est,
++    /// 美东时间 America/New_York（自动按 2007+ 美国夏令时规则在 EST/EDT 间切换）
++    #[default]
++    #[serde(alias = "et", alias = "ny")]
++    UsEastern,
++}
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub struct TimeWindow {
++    pub start_min: u32,
++    pub end_min: u32,
++}
++
++impl TimeWindow {
++    pub fn parse(raw: &str) -> Result<Self> {
++        let trimmed = raw.trim();
++        let (start_s, end_s) = trimmed
++            .split_once('-')
++            .with_context(|| format!("invalid session window '{raw}', expected HH:MM-HH:MM"))?;
++        let start_min = parse_hhmm(start_s, false)
++            .with_context(|| format!("invalid start time in session window '{raw}'"))?;
++        let end_min = parse_hhmm(end_s, true)
++            .with_context(|| format!("invalid end time in session window '{raw}'"))?;
++        if start_min == end_min {
++            bail!("session window '{raw}' must have non-zero duration");
++        }
++        Ok(Self { start_min, end_min })
++    }
++
++    /// 半开区间 [start_min, end_min)，支持跨午夜（例如 22:00-02:00）
++    pub fn contains(&self, minute_of_day: u32) -> bool {
++        if self.start_min < self.end_min {
++            minute_of_day >= self.start_min && minute_of_day < self.end_min
++        } else {
++            minute_of_day >= self.start_min || minute_of_day < self.end_min
++        }
++    }
++}
++
++fn parse_hhmm(s: &str, allow_2400: bool) -> Result<u32> {
++    let (hh_s, mm_s) = s
++        .trim()
++        .split_once(':')
++        .with_context(|| format!("expected HH:MM, got '{s}'"))?;
++    let hh: u32 = hh_s.parse().with_context(|| format!("invalid hour '{hh_s}'"))?;
++    let mm: u32 = mm_s.parse().with_context(|| format!("invalid minute '{mm_s}'"))?;
++    if allow_2400 && hh == 24 && mm == 0 {
++        return Ok(24 * 60);
++    }
++    if hh >= 24 || mm >= 60 {
++        bail!("time '{s}' out of range");
++    }
++    Ok(hh * 60 + mm)
++}
++
++/// 按美国 2007+ 夏令时规则判断 UTC 时刻是否处于美东夏令时 (EDT, UTC-4)：
++/// - 开始：3 月第 2 个周日 02:00 EST = 07:00 UTC
++/// - 结束：11 月第 1 个周日 02:00 EDT = 06:00 UTC
++fn is_us_eastern_dst(now_utc: DateTime<Utc>) -> bool {
++    let year = now_utc.year();
++    let mar1 = NaiveDate::from_ymd_opt(year, 3, 1).expect("valid March 1");
++    let first_sun_mar = 1 + (7 - mar1.weekday().num_days_from_sunday()) % 7;
++    let second_sun_mar = first_sun_mar + 7;
++    let dst_start_utc = NaiveDate::from_ymd_opt(year, 3, second_sun_mar)
++        .expect("valid 2nd Sunday of March")
++        .and_hms_opt(7, 0, 0)
++        .expect("valid time")
++        .and_utc();
++
++    let nov1 = NaiveDate::from_ymd_opt(year, 11, 1).expect("valid Nov 1");
++    let first_sun_nov = 1 + (7 - nov1.weekday().num_days_from_sunday()) % 7;
++    let dst_end_utc = NaiveDate::from_ymd_opt(year, 11, first_sun_nov)
++        .expect("valid 1st Sunday of Nov")
++        .and_hms_opt(6, 0, 0)
++        .expect("valid time")
++        .and_utc();
++
++    now_utc >= dst_start_utc && now_utc < dst_end_utc
++}
++
++#[derive(Debug, Clone, Deserialize)]
++pub struct SessionConfig {
++    #[serde(default)]
++    pub enabled: bool,
++    #[serde(default)]
++    pub timezone: SessionTimezone,
++    #[serde(default)]
++    pub allow_weekends: bool,
++    #[serde(default)]
++    pub allowed_windows: Vec<String>,
++    #[serde(default)]
++    pub blocked_windows: Vec<String>,
++}
++
++impl Default for SessionConfig {
++    fn default() -> Self {
++        Self {
++            enabled: false,
++            timezone: SessionTimezone::UsEastern,
++            allow_weekends: false,
++            allowed_windows: Vec::new(),
++            blocked_windows: Vec::new(),
++        }
++    }
++}
++
++impl SessionConfig {
++    pub fn validate(&self) -> Result<()> {
++        for raw in &self.allowed_windows {
++            TimeWindow::parse(raw)?;
++        }
++        for raw in &self.blocked_windows {
++            TimeWindow::parse(raw)?;
++        }
++        Ok(())
++    }
++
++    pub fn to_local(&self, now_utc: DateTime<Utc>) -> DateTime<FixedOffset> {
++        let offset = match self.timezone {
++            SessionTimezone::Utc => FixedOffset::east_opt(0).expect("UTC offset"),
++            SessionTimezone::Est => FixedOffset::west_opt(5 * 3600).expect("EST offset"),
++            SessionTimezone::UsEastern => {
++                if is_us_eastern_dst(now_utc) {
++                    FixedOffset::west_opt(4 * 3600).expect("EDT offset")
++                } else {
++                    FixedOffset::west_opt(5 * 3600).expect("EST offset")
++                }
++            }
++        };
++        now_utc.with_timezone(&offset)
++    }
++
++    /// 返回当前时刻是否允许双边开新仓报价；窗口外仍允许 reduce_only 减仓。
++    pub fn is_open_at(&self, now_utc: DateTime<Utc>) -> bool {
++        if !self.enabled {
++            return true;
++        }
++        let local = self.to_local(now_utc);
++        if !self.allow_weekends && matches!(local.weekday(), Weekday::Sat | Weekday::Sun) {
++            return false;
++        }
++        let minute_of_day = local.hour() * 60 + local.minute();
++
++        for raw in &self.blocked_windows {
++            if let Ok(w) = TimeWindow::parse(raw) {
++                if w.contains(minute_of_day) {
++                    return false;
++                }
++            }
++        }
++
++        if self.allowed_windows.is_empty() {
++            return true;
++        }
++
++        self.allowed_windows
++            .iter()
++            .filter_map(|raw| TimeWindow::parse(raw).ok())
++            .any(|w| w.contains(minute_of_day))
++    }
++}
++
+ /// 严禁实现 Deserialize 或直接打印私钥
+ #[derive(Clone)]
+ pub struct Credentials {
+@@ -159,6 +330,7 @@
+                 "max_open_orders must be >= 2 * levels_per_side"
+             );
+         }
++        cfg.session.validate()?;
+         Ok(cfg)
+     }
+ }
+@@ -180,12 +352,22 @@
+ mod tests {
+     use super::*;
+ 
++    fn utc(y: i32, m: u32, d: u32, hh: u32, mm: u32) -> DateTime<Utc> {
++        NaiveDate::from_ymd_opt(y, m, d)
++            .unwrap()
++            .and_hms_opt(hh, mm, 0)
++            .unwrap()
++            .and_utc()
++    }
++
+     #[test]
+     fn effective_max_open_orders_derives_from_levels_per_side() {
+         let raw = include_str!("../config.example.toml");
+         let cfg: AppConfig = toml::from_str(raw).unwrap();
+         assert_eq!(cfg.quote.levels_per_side, 1);
+         assert_eq!(cfg.effective_max_open_orders(), 4);
++        assert!(!cfg.session.enabled);
++        cfg.session.validate().unwrap();
+ 
+         let mut cfg2 = cfg.clone();
+         cfg2.quote.levels_per_side = 2;
+@@ -194,4 +376,75 @@
+         cfg2.risk.max_open_orders = Some(8);
+         assert_eq!(cfg2.effective_max_open_orders(), 8);
+     }
+-}
++
++    #[test]
++    fn session_gate_disabled_always_open_and_backward_compatible() {
++        let cfg = SessionConfig::default();
++        assert!(!cfg.enabled);
++        // 周六任意时刻：关闭门控时仍开放
++        assert!(cfg.is_open_at(utc(2026, 12, 5, 14, 0)));
++    }
++
++    #[test]
++    fn session_gate_us_eastern_handles_winter_est_dst_and_weekends() {
++        let cfg = SessionConfig {
++            enabled: true,
++            timezone: SessionTimezone::UsEastern,
++            allow_weekends: false,
++            allowed_windows: vec!["09:30-15:00".into()],
++            blocked_windows: vec!["15:00-16:00".into()],
++        };
++        cfg.validate().unwrap();
++
++        // 2026-12-04 周五（冬令时 EST=UTC-5）：14:30 UTC = 09:30 EST -> 开；19:59 UTC = 14:59 EST -> 开
++        assert!(!cfg.is_open_at(utc(2026, 12, 4, 14, 29)));
++        assert!(cfg.is_open_at(utc(2026, 12, 4, 14, 30)));
++        assert!(cfg.is_open_at(utc(2026, 12, 4, 19, 59)));
++        // 20:00 UTC = 15:00 EST（尾盘禁用时段）-> 关
++        assert!(!cfg.is_open_at(utc(2026, 12, 4, 20, 0)));
++        // 2026-12-05 周六 15:00 UTC = 10:00 EST（周末）-> 关
++        assert!(!cfg.is_open_at(utc(2026, 12, 5, 15, 0)));
++
++        // 2026-07-06 周一（夏令时 EDT=UTC-4）：13:30 UTC = 09:30 EDT -> 开；19:00 UTC = 15:00 EDT -> 关
++        assert!(!cfg.is_open_at(utc(2026, 7, 6, 13, 29)));
++        assert!(cfg.is_open_at(utc(2026, 7, 6, 13, 30)));
++        assert!(cfg.is_open_at(utc(2026, 7, 6, 18, 59)));
++        assert!(!cfg.is_open_at(utc(2026, 7, 6, 19, 0)));
++    }
++
++    #[test]
++    fn session_gate_utc_and_fixed_est_and_midnight_wrap() {
++        let utc_cfg = SessionConfig {
++            enabled: true,
++            timezone: SessionTimezone::Utc,
++            allow_weekends: true,
++            allowed_windows: vec!["22:00-02:00".into()],
++            blocked_windows: vec!["23:30-00:00".into()],
++        };
++        assert!(utc_cfg.is_open_at(utc(2026, 12, 5, 22, 30)));
++        assert!(!utc_cfg.is_open_at(utc(2026, 12, 5, 23, 45))); // blocked takes precedence
++        assert!(utc_cfg.is_open_at(utc(2026, 12, 6, 1, 59)));
++        assert!(!utc_cfg.is_open_at(utc(2026, 12, 6, 2, 0)));
++
++        // 固定 EST (UTC-5) 在夏季不偏移到 UTC-4
++        let fixed_est = SessionConfig {
++            enabled: true,
++            timezone: SessionTimezone::Est,
++            allow_weekends: false,
++            allowed_windows: vec!["09:30-15:00".into()],
++            blocked_windows: vec![],
++        };
++        assert!(!fixed_est.is_open_at(utc(2026, 7, 6, 14, 0))); // 09:00 fixed EST
++        assert!(fixed_est.is_open_at(utc(2026, 7, 6, 14, 30))); // 09:30 fixed EST
++    }
++
++    #[test]
++    fn invalid_session_window_fails_validation() {
++        let bad = SessionConfig {
++            enabled: true,
++            allowed_windows: vec!["25:00-26:00".into()],
++            ..Default::default()
++        };
++        assert!(bad.validate().is_err());
++    }
++}
+--- a/bulk-us500-mm/src/execution/bulk_exec.rs
++++ b/bulk-us500-mm/src/execution/bulk_exec.rs
+@@ -7,9 +7,11 @@
+ use anyhow::{Context, Result};
+ use reqwest::Client;
+ use serde_json::{json, Value};
+-use std::collections::HashMap;
++use std::collections::{HashMap, VecDeque};
+ use std::sync::Arc;
+ use std::time::{Duration, Instant};
++
++const MAX_RECENT_QUOTE_MIDS: usize = 1024;
+ 
+ #[derive(Debug, Clone)]
+ pub struct LiveOrder {
+@@ -17,6 +19,8 @@
+     pub is_buy: bool,
+     pub price: f64,
+     pub remaining_abs_sz: f64,
++    /// 下单报价时的本地盘口中价（用于消除 l2Delta 抢跑 fill 的 SC 测量误差）
++    pub mid_at_quote: Option<f64>,
+ }
+ 
+ pub struct TokenBucket {
+@@ -137,6 +141,9 @@
+     quote_bucket: TokenBucket,
+     cancel_bucket: TokenBucket,
+     pub live_orders: HashMap<String, LiveOrder>,
++    /// 有界 ring 缓存：保留最近 1024 笔由本引擎发出订单的 mid_at_quote，防止 orderUpdate:filled 先于 fill 到达导致缺失
++    recent_quote_mids: HashMap<String, f64>,
++    recent_quote_mid_order: VecDeque<String>,
+     /// 挂单状态是否未与交易所同步（为 true 时禁止发送新的普通报价，仅允许 cancel_all 与 REST 对账）
+     orders_unsynced: bool,
+     unsynced_reason: Option<&'static str>,
+@@ -170,6 +177,8 @@
+                 risk_cfg.cancel_reserve_burst,
+             ),
+             live_orders: HashMap::new(),
++            recent_quote_mids: HashMap::with_capacity(MAX_RECENT_QUOTE_MIDS),
++            recent_quote_mid_order: VecDeque::with_capacity(MAX_RECENT_QUOTE_MIDS),
+             orders_unsynced: false,
+             unsynced_reason: None,
+             observed_exchange_open_orders: 0,
+@@ -210,6 +219,29 @@
+     /// 未同步或挂单超限时严格禁止新挂单
+     pub fn can_submit_new_quotes(&self) -> bool {
+         !self.orders_unsynced && !self.is_open_order_cap_exceeded()
++    }
++
++    pub fn record_quote_mid(&mut self, oid: &str, mid_at_quote: f64) {
++        if oid.is_empty() || !mid_at_quote.is_finite() || mid_at_quote <= 0.0 {
++            return;
++        }
++        if !self.recent_quote_mids.contains_key(oid) {
++            self.recent_quote_mid_order.push_back(oid.to_string());
++        }
++        self.recent_quote_mids.insert(oid.to_string(), mid_at_quote);
++        while self.recent_quote_mid_order.len() > MAX_RECENT_QUOTE_MIDS {
++            if let Some(evicted) = self.recent_quote_mid_order.pop_front() {
++                self.recent_quote_mids.remove(&evicted);
++            }
++        }
++    }
++
++    /// 查询订单对应的报价时盘口中价（优先活单缓存，其次最近 1024 笔有界历史缓存）
++    pub fn quote_mid_for_order(&self, oid: &str) -> Option<f64> {
++        self.live_orders
++            .get(oid)
++            .and_then(|o| o.mid_at_quote)
++            .or_else(|| self.recent_quote_mids.get(oid).copied())
+     }
+ 
+     /// 启动时动态获取 /exchangeInfo 合约精度，禁止写死 tickSize / stepSize / minNotional
+@@ -281,6 +313,7 @@
+         self.live_orders.clear();
+         for o in &account.open_orders {
+             if o.symbol == self.symbol {
++                let mid_at_quote = self.recent_quote_mids.get(&o.order_id).copied();
+                 self.live_orders.insert(
+                     o.order_id.clone(),
+                     LiveOrder {
+@@ -288,6 +321,7 @@
+                         is_buy: !o.size.is_sell(),
+                         price: o.price,
+                         remaining_abs_sz: o.size.abs(),
++                        mid_at_quote,
+                     },
+                 );
+             }
+@@ -362,6 +396,17 @@
+         resp: &OrderResponse,
+         raw: &Value,
+     ) {
++        self.apply_batch_order_response_with_mid(cancel_oids, new_quotes, None, resp, raw);
++    }
++
++    pub fn apply_batch_order_response_with_mid(
++        &mut self,
++        cancel_oids: &[String],
++        new_quotes: &[DesiredQuote],
++        mid_at_quote: Option<f64>,
++        resp: &OrderResponse,
++        raw: &Value,
++    ) {
+         let summary = summarize_response_redacted(raw);
+ 
+         // 鉴权/协议级错误在 HTTP 200 时也会通过 status == "error" 返回
+@@ -441,6 +486,9 @@
+                             Some(rsz) if rsz.abs() > 0.0 => (!rsz.is_sell(), rsz.abs()),
+                             _ => (q.is_buy, q.size),
+                         };
++                        if let Some(mq) = mid_at_quote {
++                            self.record_quote_mid(&oid, mq);
++                        }
+                         self.live_orders.insert(
+                             oid.clone(),
+                             LiveOrder {
+@@ -448,6 +496,7 @@
+                                 is_buy,
+                                 price: q.price,
+                                 remaining_abs_sz,
++                                mid_at_quote,
+                             },
+                         );
+                     }
+@@ -466,6 +515,9 @@
+                         } else {
+                             (q.is_buy, q.size)
+                         };
++                        if let Some(mq) = mid_at_quote {
++                            self.record_quote_mid(&oid, mq);
++                        }
+                         self.live_orders.insert(
+                             oid.clone(),
+                             LiveOrder {
+@@ -473,6 +525,7 @@
+                                 is_buy,
+                                 price: q.price,
+                                 remaining_abs_sz,
++                                mid_at_quote,
+                             },
+                         );
+                     }
+@@ -486,6 +539,9 @@
+                             Some(nsz) if nsz.abs() > 0.0 => (!nsz.is_sell(), nsz.abs()),
+                             _ => (q.is_buy, q.size),
+                         };
++                        if let Some(mq) = mid_at_quote {
++                            self.record_quote_mid(&oid, mq);
++                        }
+                         self.live_orders.insert(
+                             oid.clone(),
+                             LiveOrder {
+@@ -493,6 +549,7 @@
+                                 is_buy,
+                                 price: q.price,
+                                 remaining_abs_sz,
++                                mid_at_quote,
+                             },
+                         );
+                     }
+@@ -502,6 +559,9 @@
+                         unexpected_or_missing_oid = true;
+                     } else {
+                         live_parsed += 1;
++                        if let Some(mq) = mid_at_quote {
++                            self.record_quote_mid(&oid, mq);
++                        }
+                         self.live_orders.insert(
+                             oid.clone(),
+                             LiveOrder {
+@@ -509,6 +569,7 @@
+                                 is_buy: q.is_buy,
+                                 price: q.price,
+                                 remaining_abs_sz: q.size,
++                                mid_at_quote,
+                             },
+                         );
+                     }
+@@ -542,6 +603,9 @@
+                     tracing::warn!(%oid, ?reason, "order rejected by exchange");
+                 }
+                 OrderActionStatus::Filled { oid, .. } => {
++                    if let Some(mq) = mid_at_quote {
++                        self.record_quote_mid(&oid, mq);
++                    }
+                     known_non_resting += 1;
+                     tracing::debug!(%oid, "order filled immediately");
+                 }
+@@ -584,6 +648,18 @@
+         cancel_oids: Vec<String>,
+         new_quotes: Vec<DesiredQuote>,
+         allow_alo_slide: bool,
++    ) -> Result<Option<(OrderResponse, Value, f64)>> {
++        self.execute_batch_quote_with_mid(cancel_oids, new_quotes, allow_alo_slide, None)
++            .await
++    }
++
++    /// 带报价瞬时中价记录的批量改单，供 DualLedger 精确核算 quote_spread_capture_bps
++    pub async fn execute_batch_quote_with_mid(
++        &mut self,
++        cancel_oids: Vec<String>,
++        new_quotes: Vec<DesiredQuote>,
++        allow_alo_slide: bool,
++        mid_at_quote: Option<f64>,
+     ) -> Result<Option<(OrderResponse, Value, f64)>> {
+         if !new_quotes.is_empty() && !self.can_submit_new_quotes() {
+             tracing::warn!(
+@@ -636,7 +712,7 @@
+             }
+         };
+ 
+-        self.apply_batch_order_response(&cancel_oids, &new_quotes, &resp, &raw);
++        self.apply_batch_order_response_with_mid(&cancel_oids, &new_quotes, mid_at_quote, &resp, &raw);
+         Ok(Some((resp, raw, rtt_ms)))
+     }
+ 
+@@ -802,6 +878,7 @@
+                 is_buy: true,
+                 price: 7349.0,
+                 remaining_abs_sz: 0.01,
++                mid_at_quote: None,
+             },
+         );
+         exec.mark_orders_unsynced("ws_snapshot_fewer_open_orders");
+@@ -935,4 +1012,31 @@
+         assert!(!s.contains("FakeBase58Pubkey1234567890abcdef"));
+         assert!(s.contains("for pubkey: <REDACTED>"));
+     }
++
++    #[test]
++    fn mid_at_quote_persists_across_live_order_removal_and_is_bounded() {
++        let mut exec = test_executor(4);
++        let q = sample_quote(true);
++        let raw = json!({
++            "status": "ok",
++            "response": {
++                "type": "order",
++                "data": { "statuses": [ { "resting": { "oid": "oid_mid_test" } } ] }
++            }
++        });
++        let resp: OrderResponse = serde_json::from_value(raw.clone()).unwrap();
++        exec.apply_batch_order_response_with_mid(&[], &[q], Some(7350.25), &resp, &raw);
++        assert_eq!(exec.quote_mid_for_order("oid_mid_test"), Some(7350.25));
++
++        // 模拟 orderUpdate:filled 先于 WS fill 到达并移除活单：仍应查得到 mid_at_quote
++        exec.live_orders.remove("oid_mid_test");
++        assert_eq!(exec.quote_mid_for_order("oid_mid_test"), Some(7350.25));
++
++        // 验证有界缓存不会无限增长
++        for i in 0..(MAX_RECENT_QUOTE_MIDS + 10) {
++            exec.record_quote_mid(&format!("ring_{i}"), 7350.0 + i as f64 * 0.01);
++        }
++        assert_eq!(exec.recent_quote_mids.len(), MAX_RECENT_QUOTE_MIDS);
++        assert!(exec.quote_mid_for_order("oid_mid_test").is_none());
++    }
+ }
+--- a/bulk-us500-mm/src/main.rs
++++ b/bulk-us500-mm/src/main.rs
+@@ -8,6 +8,7 @@
+ mod telemetry;
+ 
+ use anyhow::Result;
++use chrono::Utc;
+ use clap::Parser;
+ use config::{AppConfig, Credentials};
+ use execution::{
+@@ -238,6 +239,8 @@
+         symbol = %cfg.exchange.symbol,
+         max_open_orders,
+         snapshot_jump_limit_usd,
++        session_gate_enabled = cfg.session.enabled,
++        session_timezone = ?cfg.session.timezone,
+         "live sandbox engine starting"
+     );
+ 
+@@ -261,6 +264,7 @@
+     let mut ref_basis = RefBasisState::default();
+     let mut hyst = HysteresisState::default();
+     let mut in_flatten_mode = false;
++    let mut last_session_open: Option<bool> = None;
+     let mut pending_jump_reconcile = false;
+     let mut last_rest_reconcile_attempt: Option<Instant> = None;
+ 
+@@ -658,6 +662,21 @@
+                     }
+ 
+                     let Some(tob) = book.top_of_book() else { continue };
++                    let now_utc = Utc::now();
++                    let session_open = cfg.session.is_open_at(now_utc);
++                    if cfg.session.enabled && last_session_open != Some(session_open) {
++                        let local_now = cfg.session.to_local(now_utc);
++                        tracing::info!(
++                            symbol = %cfg.exchange.symbol,
++                            session_open,
++                            timezone = ?cfg.session.timezone,
++                            local_time = %local_now.to_rfc3339(),
++                            net_size = inv.net_size,
++                            "trading session gate state changed"
++                        );
++                        last_session_open = Some(session_open);
++                    }
++
+                     let (decision, next_hyst) = compute_quotes(
+                         &tob,
+                         &ref_basis,
+@@ -667,6 +686,7 @@
+                         &cfg.quote,
+                         &cfg.inventory,
+                         quote_mode,
++                        session_open,
+                         now_unix_ns(),
+                     );
+                     hyst = next_hyst;
+@@ -715,7 +735,12 @@
+ 
+                     if !cancel_oids.is_empty() || !new_quotes.is_empty() {
+                         match exec
+-                            .execute_batch_quote(cancel_oids, new_quotes, cfg.quote.allow_alo_slide)
++                            .execute_batch_quote_with_mid(
++                                cancel_oids,
++                                new_quotes,
++                                cfg.quote.allow_alo_slide,
++                                Some(tob.mid_px),
++                            )
+                             .await
+                         {
+                             Ok(Some((_, _, rtt_ms))) => ledger.record_rtt(rtt_ms),
+@@ -813,6 +838,7 @@
+                 exec.live_orders.remove(&ou.oid);
+             } else {
+                 let is_buy = ou.is_buy();
++                let mid_at_quote = exec.quote_mid_for_order(&ou.oid);
+                 exec.live_orders.insert(
+                     ou.oid.clone(),
+                     LiveOrder {
+@@ -820,6 +846,7 @@
+                         is_buy,
+                         price: ou.px,
+                         remaining_abs_sz: ou.sz.abs(),
++                        mid_at_quote,
+                     },
+                 );
+             }
+@@ -840,6 +867,7 @@
+     symbol: &str,
+     now: Instant,
+     book: &LocalOrderBook,
++    exec: &BulkExecutor,
+     inv: &mut InventoryState,
+     ledger: &mut DualLedger,
+ ) {
+@@ -857,7 +885,8 @@
+                 return;
+             }
+             let mid = book.top_of_book().map(|t| t.mid_px).unwrap_or(fill.price);
+-            if ledger.on_fill(&fill, mid, now) {
++            let mid_at_quote = exec.quote_mid_for_order(&fill.order_id);
++            if ledger.on_fill(&fill, mid, mid_at_quote, now) {
+                 let delta = if fill.is_buy {
+                     fill.size.abs()
+                 } else {
+@@ -1177,7 +1206,7 @@
+                     }
+                     "fill" => {
+                         handled = true;
+-                        apply_ws_fill(d, symbol, now, book, inv, ledger);
++                        apply_ws_fill(d, symbol, now, book, exec, inv, ledger);
+                     }
+                     "positionUpdate" => {
+                         handled = true;
+@@ -1237,12 +1266,12 @@
+ 
+                 if let Some(fill_val) = d.get("fill") {
+                     handled = true;
+-                    apply_ws_fill(fill_val, symbol, now, book, inv, ledger);
++                    apply_ws_fill(fill_val, symbol, now, book, exec, inv, ledger);
+                 }
+                 if let Some(arr) = d.get("fills").and_then(Value::as_array) {
+                     handled = true;
+                     for item in arr {
+-                        apply_ws_fill(item, symbol, now, book, inv, ledger);
++                        apply_ws_fill(item, symbol, now, book, exec, inv, ledger);
+                     }
+                 }
+ 
+@@ -1707,4 +1736,102 @@
+ 
+         let _ = std::fs::remove_dir_all(&tmp_dir);
+     }
++
++    #[test]
++    fn ws_fill_records_mid_at_quote_even_when_order_update_filled_arrives_first() {
++        let (mut exec, _guard, mut book, now) = test_components();
++        let tmp_dir = std::env::temp_dir().join(format!(
++            "bulk_us500_ws_mid_quote_test_{}",
++            now_unix_ns()
++        ));
++        let mut ledger = DualLedger::new(tmp_dir.to_str().unwrap(), 0.5).unwrap();
++        let mut inv = InventoryState::default();
++        let mut got_snap = false;
++        let mut pending_jump = false;
++        let mut latest_equity = 300.0;
++
++        // 1. 挂单时本地中价为 7350.25，HTTP 回执返回 resting
++        let raw_ack = json!({
++            "status": "ok",
++            "response": {
++                "type": "order",
++                "data": { "statuses": [ { "resting": { "oid": "oid_race_1" } } ] }
++            }
++        });
++        let resp: protocol::types::OrderResponse = serde_json::from_value(raw_ack.clone()).unwrap();
++        let q = strategy::quote_engine::DesiredQuote {
++            is_buy: true,
++            price: 7350.0,
++            size: 0.008,
++            reduce_only: false,
++        };
++        exec.apply_batch_order_response_with_mid(&[], &[q], Some(7350.25), &resp, &raw_ack);
++
++        // 2. 模拟扫单先经 l2Snapshot 把本地中价打到 7350.0，且 orderUpdate:filled 先把活单移除
++        book.apply_snapshot(
++            &BookPayload {
++                symbol: Some("US500-USD".into()),
++                timestamp: 2000,
++                levels: [
++                    vec![RawBookLevel::Arr(7349.95, 5.0)],
++                    vec![RawBookLevel::Arr(7350.05, 5.0)],
++                ],
++            },
++            now,
++        );
++        let ou_env = json!({
++            "type": "account",
++            "data": {
++                "type": "orderUpdate",
++                "oid": "oid_race_1",
++                "sym": "US500-USD",
++                "px": 7350.0,
++                "origSz": 0.008,
++                "sz": 0.0,
++                "fillSz": 0.008,
++                "status": "filled",
++                "iso": false
++            }
++        });
++        handle_ws_message(
++            &ou_env, "US500-USD", now, 180.0, 287.5,
++            &mut book, &mut exec, &mut inv, &mut ledger,
++            &mut got_snap, &mut pending_jump, &mut latest_equity,
++        );
++        assert!(exec.live_orders.is_empty());
++
++        // 3. 随后 WS fill 到达：账本依然准确记录 mid_at_quote = 7350.25
++        let fill_env = json!({
++            "type": "account",
++            "data": {
++                "type": "fill",
++                "tradeId": "999:1",
++                "symbol": "US500-USD",
++                "orderId": "oid_race_1",
++                "price": 7350.0,
++                "size": 0.008,
++                "fee": 0.0,
++                "isBuy": true,
++                "reasonCode": 0,
++                "timestamp": 1796389105048040133_u64,
++                "maker": true,
++                "iso": false
++            }
++        });
++        handle_ws_message(
++            &fill_env, "US500-USD", now, 180.0, 287.5,
++            &mut book, &mut exec, &mut inv, &mut ledger,
++            &mut got_snap, &mut pending_jump, &mut latest_equity,
++        );
++
++        let entries: Vec<_> = std::fs::read_dir(&tmp_dir).unwrap().collect();
++        let log_file = entries[0].as_ref().unwrap().path();
++        let line = std::fs::read_to_string(log_file).unwrap();
++        let v: Value = serde_json::from_str(line.trim()).unwrap();
++        assert!((v["mid_at_quote"].as_f64().unwrap() - 7350.25).abs() < 1e-9);
++        assert!((v["mid_at_fill"].as_f64().unwrap() - 7350.0).abs() < 1e-9);
++        assert!(v["quote_spread_capture_bps"].as_f64().unwrap() > 0.30);
++
++        let _ = std::fs::remove_dir_all(&tmp_dir);
++    }
+ }
+--- a/bulk-us500-mm/src/strategy/quote_engine.rs
++++ b/bulk-us500-mm/src/strategy/quote_engine.rs
+@@ -84,6 +84,7 @@
+     q_cfg: &QuoteConfig,
+     i_cfg: &InventoryConfig,
+     mode: QuoteMode,
++    session_open: bool,
+     now_ns: u64,
+ ) -> (QuoteDecision, HysteresisState) {
+     let mut next_hyst = hyst.clone();
+@@ -93,13 +94,14 @@
+ 
+     // 1. 决定允许挂单的方向与 reduce_only 标记
+     let spread_ok = tob.spread_bps >= q_cfg.min_spread_bps;
++    let allow_new_risk = spread_ok && session_open;
+     let mut allow_bid;
+     let mut allow_ask;
+     let mut bid_reduce_only = false;
+     let mut ask_reduce_only = false;
+ 
+     if force_flatten {
+-        // 硬上限强制减仓：严禁加仓侧，忽略窄点差门控，只挂能减小 |net_size| 的一侧
++        // 硬上限强制减仓：严禁加仓侧，忽略窄点差与交易时段门控，只挂能减小 |net_size| 的一侧
+         if inv.net_size > 1e-12 {
+             allow_bid = false;
+             allow_ask = true;
+@@ -113,10 +115,10 @@
+             allow_ask = false;
+         }
+     } else {
+-        allow_bid = spread_ok;
+-        allow_ask = spread_ok;
+-
+-        if !spread_ok {
++        allow_bid = allow_new_risk;
++        allow_ask = allow_new_risk;
++
++        if !allow_new_risk {
+             if inv.net_size < -1e-12 {
+                 allow_bid = true;
+                 bid_reduce_only = true;
+@@ -324,6 +326,12 @@
+             "hard_cap_flatten_below_min_notional"
+         } else {
+             "hard_cap_force_reduce_only"
++        }
++    } else if !session_open {
++        if inv.net_size.abs() > 1e-12 {
++            "session_gate_reduce_only"
++        } else {
++            "session_gate_paused"
+         }
+     } else if !spread_ok {
+         "spread_gate_reduce_only"
+@@ -442,6 +450,7 @@
+             &q_cfg,
+             &i_cfg,
+             QuoteMode::Normal,
++            true,
+             0,
+         );
+         assert!(matches!(dec.bid_action, SideAction::CancelSide));
+@@ -468,6 +477,7 @@
+             &q_cfg,
+             &i_cfg,
+             QuoteMode::Normal,
++            true,
+             0,
+         );
+         assert!(matches!(d1.bid_action, SideAction::Replace(_)));
+@@ -489,6 +499,7 @@
+             &q_cfg,
+             &i_cfg,
+             QuoteMode::Normal,
++            true,
+             0,
+         );
+         assert!(matches!(d2.bid_action, SideAction::Keep));
+@@ -522,6 +533,7 @@
+             &q_cfg,
+             &i_cfg,
+             QuoteMode::ForceReduceOnly,
++            true,
+             0,
+         );
+         assert_eq!(dec.reason, "hard_cap_force_reduce_only");
+@@ -567,6 +579,7 @@
+             &q_cfg,
+             &i_cfg,
+             QuoteMode::ForceReduceOnly,
++            true,
+             0,
+         );
+         assert!(matches!(dec.ask_action, SideAction::CancelSide));
+@@ -611,6 +624,7 @@
+             &q_cfg,
+             &i_cfg,
+             QuoteMode::ForceReduceOnly,
++            true,
+             0,
+         );
+         assert_eq!(dec.reason, "hard_cap_flatten_below_min_notional");
+@@ -645,10 +659,71 @@
+             &q_cfg,
+             &i_cfg,
+             QuoteMode::Normal,
++            true,
+             0,
+         );
+         assert_eq!(dec.reason, "normal_two_sided");
+         assert!(matches!(dec.bid_action, SideAction::Replace(_)));
+         assert!(matches!(dec.ask_action, SideAction::Replace(_)));
+     }
+-}
++
++    #[test]
++    fn session_gate_pauses_new_risk_when_flat_and_allows_reduce_only_when_holding() {
++        let (q_cfg, i_cfg, rules) = test_cfgs();
++        let tob = TopOfBook {
++            bid_px: 7350.0,
++            bid_sz: 1.0,
++            ask_px: 7350.60,
++            ask_sz: 1.0,
++            mid_px: 7350.30,
++            spread_bps: 0.816,
++        };
++
++        // 1. 窗口外且空仓 -> 双边 CancelSide，暂停开新仓
++        let (dec_flat, _) = compute_quotes(
++            &tob,
++            &RefBasisState::default(),
++            &InventoryState::default(),
++            &rules,
++            &HysteresisState::default(),
++            &q_cfg,
++            &i_cfg,
++            QuoteMode::Normal,
++            false,
++            0,
++        );
++        assert_eq!(dec_flat.reason, "session_gate_paused");
++        assert!(matches!(dec_flat.bid_action, SideAction::CancelSide));
++        assert!(matches!(dec_flat.ask_action, SideAction::CancelSide));
++
++        // 2. 窗口外但持有净多头（~$147，未触软上限）-> 仅允许卖侧 reduce_only 减仓
++        let long_inv = InventoryState {
++            net_size: 0.020,
++            avg_entry_px: 7350.0,
++            ..Default::default()
++        };
++        let (dec_long, _) = compute_quotes(
++            &tob,
++            &RefBasisState::default(),
++            &long_inv,
++            &rules,
++            &HysteresisState::default(),
++            &q_cfg,
++            &i_cfg,
++            QuoteMode::Normal,
++            false,
++            0,
++        );
++        assert_eq!(dec_long.reason, "session_gate_reduce_only");
++        assert!(matches!(dec_long.bid_action, SideAction::CancelSide));
++        match dec_long.ask_action {
++            SideAction::Replace(qs) => {
++                assert_eq!(qs.len(), 1);
++                assert!(!qs[0].is_buy);
++                assert!(qs[0].reduce_only);
++                assert!(qs[0].size <= long_inv.net_size.abs());
++            }
++            other => panic!("expected reduce_only ask Replace, got {:?}", other),
++        }
++    }
++}
+--- a/bulk-us500-mm/src/telemetry/ledger.rs
++++ b/bulk-us500-mm/src/telemetry/ledger.rs
+@@ -30,8 +30,12 @@
+         price: f64,
+         size: f64,
+         mid_at_fill: f64,
+-        /// 纯交易账本：相对成交瞬时中价的静态点差捕获（bps）
++        /// 下单报价瞬间的本地盘口中价（消除 l2Delta 抢跑 fill 导致的 SC=0.00 竞态偏差）
++        mid_at_quote: Option<f64>,
++        /// 纯交易账本：相对成交瞬时中价的静态点差捕获（bps，保持旧字段口径兼容）
+         spread_capture_bps: f64,
++        /// 相对挂单报价时中价的原始静态点差捕获（bps）
++        quote_spread_capture_bps: Option<f64>,
+         exchange_fee_usd: f64,
+         /// 独立激励账本：预估返佣（绝不计入纯交易 PnL）
+         est_rebate_usd: f64,
+@@ -90,7 +94,13 @@
+ 
+     /// 幂等记录成交（以 tradeId = slot:seq 去重）并排期 1s / 5s / 30s Markout 采样。
+     /// 返回 true 表示首次收到该成交，false 表示重复推送（调用方不得重复累加库存）。
+-    pub fn on_fill(&mut self, fill: &WsFill, current_mid: f64, now: Instant) -> bool {
++    pub fn on_fill(
++        &mut self,
++        fill: &WsFill,
++        current_mid: f64,
++        mid_at_quote: Option<f64>,
++        now: Instant,
++    ) -> bool {
+         if !self.seen_trade_ids.insert(fill.trade_id.clone()) {
+             return false;
+         }
+@@ -101,6 +111,9 @@
+         } else {
+             0.0
+         };
++        let valid_mid_at_quote = mid_at_quote.filter(|m| m.is_finite() && *m > 0.0);
++        let quote_spread_capture_bps =
++            valid_mid_at_quote.map(|mq| dir * ((mq - fill.price) / mq) * 10_000.0);
+         let notional = fill.price * fill.size.abs();
+         let est_rebate_usd = if fill.maker {
+             notional * (self.est_rebate_bps / 10_000.0)
+@@ -121,7 +134,9 @@
+             price: fill.price,
+             size: fill.size,
+             mid_at_fill: current_mid,
++            mid_at_quote: valid_mid_at_quote,
+             spread_capture_bps,
++            quote_spread_capture_bps,
+             exchange_fee_usd: fill.fee,
+             est_rebate_usd,
+         });
+@@ -195,3 +210,46 @@
+         }
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use serde_json::Value;
++
++    #[test]
++    fn fill_records_mid_at_quote_and_quote_spread_capture_bps() {
++        let tmp_dir = std::env::temp_dir().join(format!(
++            "bulk_us500_ledger_mid_quote_{}",
++            Utc::now().timestamp_nanos_opt().unwrap_or(0)
++        ));
++        let mut ledger = DualLedger::new(tmp_dir.to_str().unwrap(), 0.5).unwrap();
++        let fill = WsFill {
++            trade_id: "1017846864:5".into(),
++            symbol: "US500-USD".into(),
++            order_id: "oid_quote_mid".into(),
++            price: 7350.0,
++            size: 0.008,
++            fee: 0.0,
++            is_buy: true,
++            reason_code: None,
++            counterparty_hint: None,
++            timestamp: 1796389105048040133_u64,
++            maker: true,
++            iso: Some(false),
++            iso_pubkey: None,
++        };
++        // 模拟 l2Delta 抢跑导致成交瞬间 mid_at_fill 已跌至 7350.0 (SC=0.0)，但挂单时 mid_at_quote 为 7350.30
++        assert!(ledger.on_fill(&fill, 7350.0, Some(7350.30), Instant::now()));
++
++        let content = std::fs::read_to_string(&ledger.log_path).unwrap();
++        let line = content.lines().next().unwrap();
++        let v: Value = serde_json::from_str(line).unwrap();
++        assert!((v["mid_at_fill"].as_f64().unwrap() - 7350.0).abs() < 1e-9);
++        assert!((v["spread_capture_bps"].as_f64().unwrap() - 0.0).abs() < 1e-9);
++        assert!((v["mid_at_quote"].as_f64().unwrap() - 7350.30).abs() < 1e-9);
++        let qsc = v["quote_spread_capture_bps"].as_f64().unwrap();
++        assert!((qsc - (0.30 / 7350.30 * 10_000.0)).abs() < 1e-6);
++
++        let _ = std::fs::remove_dir_all(&tmp_dir);
++    }
++}
