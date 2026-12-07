@@ -1,0 +1,861 @@
+--- a/bulk-us500-mm/config.example.toml
++++ b/bulk-us500-mm/config.example.toml
+@@ -2,7 +2,12 @@
+ symbol = "US500-USD"
+ rest_base_url = "https://mainnet-api1.bulk.trade/api/v1"
+ ws_url = "wss://mainnet-ws1.bulk.trade"
+-# 是否挂载只读 Hyperliquid HIP-3 xyz:SP500 作为慢基差与熔断参考（绝不作毫秒级快撤单源）
++# 慢基差与异常熔断只读参考源："lighter"（推荐，东京 P99 ~5.8ms，动态查 orderBookDetails）| "hyperliquid" | "none"
++ref_feed_source = "lighter"
++lighter_rest_details_url = "https://mainnet.zklighter.elliot.ai/api/v1/orderBookDetails"
++lighter_ws_url = "wss://mainnet.zklighter.elliot.ai/stream"
++lighter_ref_symbol = "US500"
++# 旧 Hyperliquid HIP-3 慢参考源配置（保留兼容；当 ref_feed_source = "hyperliquid" 时生效）
+ enable_hl_ref = true
+ hl_ws_url = "wss://api.hyperliquid.xyz/ws"
+ hl_ref_coin = "xyz:SP500"
+@@ -24,6 +29,8 @@
+ size_hysteresis_ratio = 0.15
+ # 沙盒默认严格 ALO（撞盘即拒）；开启 ALO_SLIDE 时强制以回报价回写本地状态
+ allow_alo_slide = false
++# 常规报价模式下禁止跨入外部 BBO 内侧（默认 false，根治 250ms 自我抬价螺旋与 8ms 抢跑机器人联动）
++allow_improve_bbo_in_normal = false
+ # 慢基差公允价偏移权重（0.0 = 纯作熔断不偏移，初期建议 0.0~0.25）
+ ref_basis_skew_weight = 0.0
+ 
+--- a/bulk-us500-mm/src/config.rs
++++ b/bulk-us500-mm/src/config.rs
+@@ -20,6 +20,18 @@
+ 
+ fn default_max_plausible_notional_to_equity_ratio() -> f64 {
+     5.0
++}
++
++fn default_lighter_rest_details_url() -> String {
++    "https://mainnet.zklighter.elliot.ai/api/v1/orderBookDetails".to_string()
++}
++
++fn default_lighter_ws_url() -> String {
++    "wss://mainnet.zklighter.elliot.ai/stream".to_string()
++}
++
++fn default_lighter_ref_symbol() -> String {
++    "US500".to_string()
+ }
+ 
+ #[derive(Debug, Clone, Deserialize)]
+@@ -31,14 +43,46 @@
+     pub telemetry: TelemetryConfig,
+ }
+ 
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
++#[serde(rename_all = "snake_case")]
++pub enum RefFeedSource {
++    Lighter,
++    Hyperliquid,
++    None,
++}
++
+ #[derive(Debug, Clone, Deserialize)]
+ pub struct ExchangeConfig {
+     pub symbol: String,
+     pub rest_base_url: String,
+     pub ws_url: String,
++    /// 可选慢参考源；省略时若 enable_hl_ref=true 默认切至 Lighter US500（更稳、P99 ~5.8ms）
++    #[serde(default)]
++    pub ref_feed_source: Option<RefFeedSource>,
++    #[serde(default = "default_lighter_rest_details_url")]
++    pub lighter_rest_details_url: String,
++    #[serde(default = "default_lighter_ws_url")]
++    pub lighter_ws_url: String,
++    #[serde(default = "default_lighter_ref_symbol")]
++    pub lighter_ref_symbol: String,
+     pub enable_hl_ref: bool,
+     pub hl_ws_url: String,
+     pub hl_ref_coin: String,
++}
++
++impl ExchangeConfig {
++    pub fn effective_ref_feed(&self) -> RefFeedSource {
++        match self.ref_feed_source {
++            Some(src) => src,
++            None => {
++                if self.enable_hl_ref {
++                    RefFeedSource::Lighter
++                } else {
++                    RefFeedSource::None
++                }
++            }
++        }
++    }
+ }
+ 
+ #[derive(Debug, Clone, Deserialize)]
+@@ -51,6 +95,9 @@
+     pub price_hysteresis_bps: f64,
+     pub size_hysteresis_ratio: f64,
+     pub allow_alo_slide: bool,
++    /// 常规模式是否允许跨入外部 BBO 内侧报价（默认 false：买单 <= 外部买一，卖单 >= 外部卖一，防止自我抬价螺旋）
++    #[serde(default)]
++    pub allow_improve_bbo_in_normal: bool,
+     pub ref_basis_skew_weight: f64,
+ }
+ 
+@@ -186,6 +233,9 @@
+         let cfg: AppConfig = toml::from_str(raw).unwrap();
+         assert_eq!(cfg.quote.levels_per_side, 1);
+         assert_eq!(cfg.effective_max_open_orders(), 4);
++        assert_eq!(cfg.exchange.effective_ref_feed(), RefFeedSource::Lighter);
++        assert_eq!(cfg.exchange.lighter_ref_symbol, "US500");
++        assert!(!cfg.quote.allow_improve_bbo_in_normal);
+ 
+         let mut cfg2 = cfg.clone();
+         cfg2.quote.levels_per_side = 2;
+--- a/bulk-us500-mm/src/execution/bulk_exec.rs
++++ b/bulk-us500-mm/src/execution/bulk_exec.rs
+@@ -689,7 +689,7 @@
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+-    use crate::config::Credentials;
++    use crate::config::{Credentials, RefFeedSource};
+     use crate::protocol::types::{AccountMargin, AccountOpenOrder, SignedQty};
+ 
+     fn test_executor(max_open_orders: usize) -> BulkExecutor {
+@@ -697,6 +697,10 @@
+             symbol: "US500-USD".into(),
+             rest_base_url: "http://127.0.0.1:9".into(),
+             ws_url: "ws://127.0.0.1:9".into(),
++            ref_feed_source: Some(RefFeedSource::None),
++            lighter_rest_details_url: "http://127.0.0.1:9".into(),
++            lighter_ws_url: "ws://127.0.0.1:9".into(),
++            lighter_ref_symbol: "US500".into(),
+             enable_hl_ref: false,
+             hl_ws_url: "ws://127.0.0.1:9".into(),
+             hl_ref_coin: "xyz:SP500".into(),
+--- a/bulk-us500-mm/src/main.rs
++++ b/bulk-us500-mm/src/main.rs
+@@ -9,7 +9,7 @@
+ 
+ use anyhow::Result;
+ use clap::Parser;
+-use config::{AppConfig, Credentials};
++use config::{AppConfig, Credentials, RefFeedSource};
+ use execution::{
+     bulk_exec::{redact_pubkey_in_text, summarize_response_redacted, BulkExecutor, LiveOrder},
+     signer::BulkSigner,
+@@ -17,7 +17,8 @@
+ use futures_util::{SinkExt, StreamExt};
+ use marketdata::{
+     hl_ref::{spawn_hl_ref_task, BasisTracker},
+-    orderbook::LocalOrderBook,
++    lighter_ref::spawn_lighter_ref_task,
++    orderbook::{LocalOrderBook, TopOfBook},
+ };
+ use protocol::types::{
+     BookPayload, FullAccountData, PublicTrade, WsCancelAllRejected, WsCancelOneRejected, WsFill,
+@@ -202,6 +203,30 @@
+     }
+ }
+ 
++/// 提取用于报价与点差门控的真实外部盘口顶档：
++/// 始终先剔除本引擎自有活单；若剔除后某侧已无外部挂单：
++/// - 常规模式且仍有自有活单时返回 None（触发暂停/避免对着自己挂单循环抬价）
++/// - 强制减仓或空活单时安全回退到完整盘口顶档
++fn quote_tob_for_cycle(
++    book: &LocalOrderBook,
++    live_orders: &std::collections::HashMap<String, LiveOrder>,
++    quote_mode: QuoteMode,
++) -> Option<TopOfBook> {
++    if live_orders.is_empty() {
++        return book.top_of_book();
++    }
++    let ext = book.top_of_book_excluding(
++        live_orders
++            .values()
++            .map(|o| (o.is_buy, o.price, o.remaining_abs_sz)),
++    );
++    match ext {
++        Some(tob) => Some(tob),
++        None if quote_mode == QuoteMode::ForceReduceOnly => book.top_of_book(),
++        None => None,
++    }
++}
++
+ #[tokio::main]
+ async fn main() -> Result<()> {
+     tracing_subscriber::fmt()
+@@ -233,21 +258,29 @@
+     }
+ 
+     let (rules, _) = exec.fetch_market_rules().await?;
++    let ref_feed = cfg.exchange.effective_ref_feed();
+     tracing::info!(
+         ?rules,
+         symbol = %cfg.exchange.symbol,
++        ?ref_feed,
++        lighter_ref_symbol = %cfg.exchange.lighter_ref_symbol,
++        allow_improve_bbo_in_normal = cfg.quote.allow_improve_bbo_in_normal,
+         max_open_orders,
+         snapshot_jump_limit_usd,
+         "live sandbox engine starting"
+     );
+ 
+-    let hl_rx = if cfg.exchange.enable_hl_ref {
+-        Some(spawn_hl_ref_task(
++    let ref_rx = match ref_feed {
++        RefFeedSource::Lighter => Some(spawn_lighter_ref_task(
++            cfg.exchange.lighter_rest_details_url.clone(),
++            cfg.exchange.lighter_ws_url.clone(),
++            cfg.exchange.lighter_ref_symbol.clone(),
++        )),
++        RefFeedSource::Hyperliquid => Some(spawn_hl_ref_task(
+             cfg.exchange.hl_ws_url.clone(),
+             cfg.exchange.hl_ref_coin.clone(),
+-        ))
+-    } else {
+-        None
++        )),
++        RefFeedSource::None => None,
+     };
+ 
+     let mut book = LocalOrderBook::new();
+@@ -383,7 +416,7 @@
+ 
+                     if let Some(tob) = book.top_of_book() {
+                         ledger.poll_markouts(now, tob.mid_px);
+-                        if let Some(rx) = &hl_rx {
++                        if let Some(rx) = &ref_rx {
+                             ref_basis = basis_tracker.update(tob.mid_px, *rx.borrow(), now);
+                         }
+                     }
+@@ -657,7 +690,14 @@
+                         continue;
+                     }
+ 
+-                    let Some(tob) = book.top_of_book() else { continue };
++                    // 剔除自有活单后的外部真 BBO（防止把自己的顶档挂单当成市场价）
++                    let Some(tob) = quote_tob_for_cycle(&book, &exec.live_orders, quote_mode) else {
++                        if !exec.live_orders.is_empty() {
++                            let _ = exec.cancel_all_rest("no_external_bbo_excluding_own_orders").await;
++                            hyst = HysteresisState::default();
++                        }
++                        continue;
++                    };
+                     let (decision, next_hyst) = compute_quotes(
+                         &tob,
+                         &ref_basis,
+@@ -1292,6 +1332,10 @@
+             symbol: "US500-USD".into(),
+             rest_base_url: "http://127.0.0.1:9".into(),
+             ws_url: "ws://127.0.0.1:9".into(),
++            ref_feed_source: Some(RefFeedSource::None),
++            lighter_rest_details_url: "http://127.0.0.1:9".into(),
++            lighter_ws_url: "ws://127.0.0.1:9".into(),
++            lighter_ref_symbol: "US500".into(),
+             enable_hl_ref: false,
+             hl_ws_url: "ws://127.0.0.1:9".into(),
+             hl_ref_coin: "xyz:SP500".into(),
+@@ -1707,4 +1751,50 @@
+ 
+         let _ = std::fs::remove_dir_all(&tmp_dir);
+     }
++
++    #[test]
++    fn quote_tob_for_cycle_strips_own_top_order_and_returns_none_if_only_self_remains() {
++        let (mut exec, _guard, mut book, now) = test_components();
++        book.apply_snapshot(
++            &BookPayload {
++                symbol: Some("US500-USD".into()),
++                timestamp: 2000,
++                levels: [
++                    vec![
++                        RawBookLevel::Arr(7266.077, 0.008257),
++                        RawBookLevel::Arr(7265.961, 0.074900),
++                    ],
++                    vec![RawBookLevel::Arr(7266.859, 0.255800)],
++                ],
++            },
++            now,
++        );
++        exec.live_orders.insert(
++            "own_bid".into(),
++            LiveOrder {
++                oid: "own_bid".into(),
++                is_buy: true,
++                price: 7266.077,
++                remaining_abs_sz: 0.008257,
++            },
++        );
++        let tob = quote_tob_for_cycle(&book, &exec.live_orders, QuoteMode::Normal).unwrap();
++        assert!((tob.bid_px - 7265.961).abs() < 1e-6);
++
++        // 若全买盘只剩自己挂单 -> Normal 模式返回 None（避免对着自己定价）
++        book.apply_snapshot(
++            &BookPayload {
++                symbol: Some("US500-USD".into()),
++                timestamp: 3000,
++                levels: [
++                    vec![RawBookLevel::Arr(7266.077, 0.008257)],
++                    vec![RawBookLevel::Arr(7266.859, 0.255800)],
++                ],
++            },
++            now,
++        );
++        assert!(quote_tob_for_cycle(&book, &exec.live_orders, QuoteMode::Normal).is_none());
++        // ForceReduceOnly 仍可安全回退到完整盘口顶档
++        assert!(quote_tob_for_cycle(&book, &exec.live_orders, QuoteMode::ForceReduceOnly).is_some());
++    }
+ }
+--- /dev/null
++++ b/bulk-us500-mm/src/marketdata/lighter_ref.rs
+@@ -0,0 +1,321 @@
++use crate::marketdata::hl_ref::HlBboSample;
++use crate::marketdata::orderbook::{from_px_key, to_px_key};
++use anyhow::{Context, Result};
++use futures_util::{SinkExt, StreamExt};
++use reqwest::Client;
++use serde_json::{json, Value};
++use std::collections::BTreeMap;
++use std::time::{Duration, Instant};
++use tokio::sync::watch;
++use tokio_tungstenite::{connect_async, tungstenite::Message};
++
++/// 从 Lighter `/api/v1/orderBookDetails` 响应中动态解析目标 symbol 的 active market_id（严禁硬编码）
++pub fn parse_lighter_market_id(raw: &Value, target_symbol: &str) -> Result<u64> {
++    let list = raw
++        .get("order_book_details")
++        .and_then(Value::as_array)
++        .context("missing order_book_details array in Lighter response")?;
++
++    let entry = list
++        .iter()
++        .find(|m| {
++            let sym_ok = m
++                .get("symbol")
++                .and_then(Value::as_str)
++                .map(|s| s.eq_ignore_ascii_case(target_symbol))
++                .unwrap_or(false);
++            let status_ok = m
++                .get("status")
++                .and_then(Value::as_str)
++                .map(|s| s.eq_ignore_ascii_case("active"))
++                .unwrap_or(true);
++            sym_ok && status_ok
++        })
++        .with_context(|| format!("active Lighter symbol '{}' not found", target_symbol))?;
++
++    entry
++        .get("market_id")
++        .and_then(Value::as_u64)
++        .context("missing numeric market_id in Lighter orderBookDetails")
++}
++
++/// 轻量 Lighter 本地订单簿（仅用于提取慢参考中价，带 begin_nonce 断层校验）
++#[derive(Debug, Default)]
++pub struct LighterRefBook {
++    bids: BTreeMap<i64, f64>,
++    asks: BTreeMap<i64, f64>,
++    last_nonce: Option<i64>,
++    initialized: bool,
++}
++
++impl LighterRefBook {
++    pub fn clear(&mut self) {
++        self.bids.clear();
++        self.asks.clear();
++        self.last_nonce = None;
++        self.initialized = false;
++    }
++
++    pub fn apply_snapshot(&mut self, ob: &Value) {
++        self.bids.clear();
++        self.asks.clear();
++        Self::apply_side(&mut self.bids, ob.get("bids"), true);
++        Self::apply_side(&mut self.asks, ob.get("asks"), true);
++        self.last_nonce = ob.get("nonce").and_then(Value::as_i64);
++        self.initialized = true;
++    }
++
++    /// 返回 false 表示发生 begin_nonce 断层，调用方必须重订快照
++    pub fn apply_delta(&mut self, ob: &Value) -> bool {
++        if !self.initialized {
++            return false;
++        }
++        let begin_nonce = ob.get("begin_nonce").and_then(Value::as_i64);
++        if let (Some(prev), Some(begin)) = (self.last_nonce, begin_nonce) {
++            if begin != prev {
++                return false;
++            }
++        }
++        Self::apply_side(&mut self.bids, ob.get("bids"), false);
++        Self::apply_side(&mut self.asks, ob.get("asks"), false);
++        if let Some(n) = ob.get("nonce").and_then(Value::as_i64) {
++            self.last_nonce = Some(n);
++        }
++        true
++    }
++
++    fn apply_side(side: &mut BTreeMap<i64, f64>, levels: Option<&Value>, is_snapshot: bool) {
++        let Some(arr) = levels.and_then(Value::as_array) else {
++            return;
++        };
++        for lvl in arr {
++            let px = parse_num(lvl.get("price"));
++            let sz = parse_num(lvl.get("size"));
++            let (Some(px), Some(sz)) = (px, sz) else {
++                continue;
++            };
++            if px <= 0.0 {
++                continue;
++            }
++            let k = to_px_key(px);
++            if sz <= 0.0 {
++                if !is_snapshot {
++                    side.remove(&k);
++                }
++            } else {
++                side.insert(k, sz);
++            }
++        }
++    }
++
++    pub fn mid_px(&self) -> Option<f64> {
++        if !self.initialized {
++            return None;
++        }
++        let (&bid_k, _) = self.bids.iter().next_back()?;
++        let (&ask_k, _) = self.asks.iter().next()?;
++        if bid_k >= ask_k {
++            return None;
++        }
++        Some(0.5 * (from_px_key(bid_k) + from_px_key(ask_k)))
++    }
++}
++
++fn parse_num(v: Option<&Value>) -> Option<f64> {
++    let v = v?;
++    v.as_f64()
++        .or_else(|| v.as_str().and_then(|s| s.parse::<f64>().ok()))
++}
++
++async fn fetch_lighter_market_id(client: &Client, rest_url: &str, symbol: &str) -> Result<u64> {
++    let raw: Value = client
++        .get(rest_url)
++        .header("User-Agent", "bulk-us500-mm/0.1")
++        .send()
++        .await?
++        .json()
++        .await?;
++    parse_lighter_market_id(&raw, symbol)
++}
++
++/// 启动只读 Lighter US500 慢基差参考协程（动态查 market_id，复用 HlBboSample 与既有 BasisTracker）
++pub fn spawn_lighter_ref_task(
++    rest_details_url: String,
++    ws_url: String,
++    symbol: String,
++) -> watch::Receiver<Option<HlBboSample>> {
++    let (tx, rx) = watch::channel(None);
++
++    tokio::spawn(async move {
++        let http = match Client::builder().timeout(Duration::from_secs(8)).build() {
++            Ok(c) => c,
++            Err(e) => {
++                tracing::error!(error = %e, "failed to build HTTP client for Lighter ref");
++                return;
++            }
++        };
++
++        let mut book = LighterRefBook::default();
++
++        loop {
++            let market_id = match fetch_lighter_market_id(&http, &rest_details_url, &symbol).await {
++                Ok(id) => id,
++                Err(e) => {
++                    tracing::warn!(
++                        error = %e,
++                        symbol = %symbol,
++                        "Lighter orderBookDetails lookup failed, retrying in 5s"
++                    );
++                    tokio::time::sleep(Duration::from_secs(5)).await;
++                    continue;
++                }
++            };
++
++            let ob_channel = format!("order_book/{market_id}");
++            book.clear();
++
++            match connect_async(&ws_url).await {
++                Ok((ws, _)) => {
++                    let (mut write, mut read) = ws.split();
++                    let sub = json!({
++                        "type": "subscribe",
++                        "channel": ob_channel
++                    });
++                    if write.send(Message::Text(sub.to_string())).await.is_err() {
++                        tokio::time::sleep(Duration::from_secs(2)).await;
++                        continue;
++                    }
++                    tracing::info!(
++                        symbol = %symbol,
++                        market_id,
++                        "connected read-only Lighter slow reference feed"
++                    );
++
++                    let mut ping = tokio::time::interval(Duration::from_secs(30));
++                    loop {
++                        tokio::select! {
++                            _ = ping.tick() => {
++                                let hb = json!({"type": "ping"});
++                                if write.send(Message::Text(hb.to_string())).await.is_err() {
++                                    break;
++                                }
++                            }
++                            msg = read.next() => {
++                                match msg {
++                                    Some(Ok(Message::Text(txt))) => {
++                                        let Ok(v) = serde_json::from_str::<Value>(&txt) else {
++                                            continue;
++                                        };
++                                        let ty = v.get("type").and_then(Value::as_str).unwrap_or("");
++                                        if ty == "ping" {
++                                            let pong = json!({"type": "pong"});
++                                            if write.send(Message::Text(pong.to_string())).await.is_err() {
++                                                break;
++                                            }
++                                            continue;
++                                        }
++                                        if ty == "subscribed/order_book" {
++                                            if let Some(ob) = v.get("order_book") {
++                                                book.apply_snapshot(ob);
++                                                if let Some(mid) = book.mid_px() {
++                                                    let _ = tx.send(Some(HlBboSample {
++                                                        mid_px: mid,
++                                                        recv_at: Instant::now(),
++                                                    }));
++                                                }
++                                            }
++                                        } else if ty == "update/order_book" {
++                                            if let Some(ob) = v.get("order_book") {
++                                                if !book.apply_delta(ob) {
++                                                    tracing::warn!(
++                                                        symbol = %symbol,
++                                                        market_id,
++                                                        "Lighter ref order_book nonce gap; resubscribing"
++                                                    );
++                                                    book.clear();
++                                                    let unsub = json!({"type": "unsubscribe", "channel": ob_channel});
++                                                    let resub = json!({"type": "subscribe", "channel": ob_channel});
++                                                    if write.send(Message::Text(unsub.to_string())).await.is_err()
++                                                        || write.send(Message::Text(resub.to_string())).await.is_err()
++                                                    {
++                                                        break;
++                                                    }
++                                                    continue;
++                                                }
++                                                if let Some(mid) = book.mid_px() {
++                                                    let _ = tx.send(Some(HlBboSample {
++                                                        mid_px: mid,
++                                                        recv_at: Instant::now(),
++                                                    }));
++                                                }
++                                            }
++                                        }
++                                    }
++                                    Some(Ok(Message::Ping(p))) => {
++                                        if write.send(Message::Pong(p)).await.is_err() {
++                                            break;
++                                        }
++                                    }
++                                    Some(Err(_)) | None | Some(Ok(Message::Close(_))) => break,
++                                    _ => {}
++                                }
++                            }
++                        }
++                    }
++                }
++                Err(e) => {
++                    tracing::warn!(error = %e, "Lighter slow ref WS connect failed, retrying");
++                }
++            }
++            tokio::time::sleep(Duration::from_secs(2)).await;
++        }
++    });
++
++    rx
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn resolves_active_us500_market_id_dynamically() {
++        let raw = json!({
++            "order_book_details": [
++                {"symbol": "BTC", "market_id": 1, "status": "active"},
++                {"symbol": "US500", "market_id": 180, "status": "active"}
++            ]
++        });
++        assert_eq!(parse_lighter_market_id(&raw, "US500").unwrap(), 180);
++        assert_eq!(parse_lighter_market_id(&raw, "us500").unwrap(), 180);
++        assert!(parse_lighter_market_id(&raw, "UNKNOWN").is_err());
++    }
++
++    #[test]
++    fn lighter_ref_book_applies_snapshot_delta_and_detects_nonce_gap() {
++        let mut ob = LighterRefBook::default();
++        ob.apply_snapshot(&json!({
++            "nonce": 100,
++            "bids": [{"price": "7275.3", "size": "11.41847"}],
++            "asks": [{"price": "7276.7", "size": "0.75"}]
++        }));
++        assert!((ob.mid_px().unwrap() - 7276.0).abs() < 1e-6);
++
++        // 连续 begin_nonce == 100 -> 正常更新
++        assert!(ob.apply_delta(&json!({
++            "begin_nonce": 100,
++            "nonce": 101,
++            "bids": [{"price": "7275.4", "size": "0.02"}],
++            "asks": []
++        })));
++        assert!((ob.mid_px().unwrap() - 7276.05).abs() < 1e-6);
++
++        // begin_nonce 跳号 -> 返回 false 触发重订
++        assert!(!ob.apply_delta(&json!({
++            "begin_nonce": 105,
++            "nonce": 106,
++            "bids": [],
++            "asks": []
++        })));
++    }
++}
+--- a/bulk-us500-mm/src/marketdata/mod.rs
++++ b/bulk-us500-mm/src/marketdata/mod.rs
+@@ -1,2 +1,3 @@
+ pub mod hl_ref;
++pub mod lighter_ref;
+ pub mod orderbook;
+--- a/bulk-us500-mm/src/marketdata/orderbook.rs
++++ b/bulk-us500-mm/src/marketdata/orderbook.rs
+@@ -189,6 +189,67 @@
+         })
+     }
+ 
++    /// 剔除自有挂单后的真实外部盘口顶档（用于定价与点差门控，防止引擎把自己的挂单当成市场价）。
++    /// `own_orders` 元素为 `(is_buy, price, remaining_abs_sz)`。
++    pub fn top_of_book_excluding<I>(&self, own_orders: I) -> Option<TopOfBook>
++    where
++        I: IntoIterator<Item = (bool, f64, f64)>,
++    {
++        if !self.initialized {
++            return None;
++        }
++        let mut own_bids: Vec<(i64, f64)> = Vec::new();
++        let mut own_asks: Vec<(i64, f64)> = Vec::new();
++        for (is_buy, px, sz) in own_orders {
++            if px <= 0.0 || sz <= 0.0 || !px.is_finite() || !sz.is_finite() {
++                continue;
++            }
++            let k = to_px_key(px);
++            let target = if is_buy { &mut own_bids } else { &mut own_asks };
++            if let Some(entry) = target.iter_mut().find(|(ek, _)| *ek == k) {
++                entry.1 += sz;
++            } else {
++                target.push((k, sz));
++            }
++        }
++
++        let (best_bid_k, bid_sz) = self.bids.iter().rev().find_map(|(&k, &sz)| {
++            let own = own_bids
++                .iter()
++                .find(|(ek, _)| *ek == k)
++                .map(|(_, s)| *s)
++                .unwrap_or(0.0);
++            let ext = sz - own;
++            (ext > 1e-9).then_some((k, ext))
++        })?;
++
++        let (best_ask_k, ask_sz) = self.asks.iter().find_map(|(&k, &sz)| {
++            let own = own_asks
++                .iter()
++                .find(|(ek, _)| *ek == k)
++                .map(|(_, s)| *s)
++                .unwrap_or(0.0);
++            let ext = sz - own;
++            (ext > 1e-9).then_some((k, ext))
++        })?;
++
++        if best_bid_k >= best_ask_k {
++            return None;
++        }
++        let bid_px = from_px_key(best_bid_k);
++        let ask_px = from_px_key(best_ask_k);
++        let mid_px = 0.5 * (bid_px + ask_px);
++        let spread_bps = ((ask_px - bid_px) / mid_px) * 10_000.0;
++        Some(TopOfBook {
++            bid_px,
++            bid_sz,
++            ask_px,
++            ask_sz,
++            mid_px,
++            spread_bps,
++        })
++    }
++
+     /// 计算最近 window 内的最大中价振幅（bps）
+     pub fn max_jump_bps(&self, now: Instant, window: Duration) -> f64 {
+         let cutoff = now.checked_sub(window).unwrap_or(now);
+@@ -252,4 +313,39 @@
+         // 之后再收到相同 timestamp=200 且期间无 delta 的冻结重复帧，应安全跳过
+         assert!(!ob.apply_snapshot(&snap(200, 7350.0, 7351.0), t0 + Duration::from_millis(250)));
+     }
+-}
++
++    #[test]
++    fn top_of_book_excluding_strips_own_solo_top_level_and_retains_shared_level() {
++        let mut ob = LocalOrderBook::new();
++        let t0 = Instant::now();
++        ob.apply_snapshot(
++            &BookPayload {
++                symbol: Some("US500-USD".into()),
++                timestamp: 100,
++                levels: [
++                    vec![
++                        RawBookLevel::Arr(7266.077, 0.00825756), // 仅我方 $60 买单
++                        RawBookLevel::Arr(7265.961, 0.0749007),  // 真实外部买一
++                    ],
++                    vec![
++                        RawBookLevel::Arr(7266.859, 0.25583969), // 共享卖一（我方 0.008 + 外部 0.247）
++                    ],
++                ],
++            },
++            t0,
++        );
++
++        let ext = ob
++            .top_of_book_excluding([
++                (true, 7266.077, 0.00825756),
++                (false, 7266.859, 0.00825700),
++            ])
++            .unwrap();
++        // 剔除我方独挂顶档后，买一准确回落到外部真买一 7265.961
++        assert!((ext.bid_px - 7265.961).abs() < 1e-6);
++        assert!((ext.bid_sz - 0.0749007).abs() < 1e-6);
++        // 共享卖一保留，仅扣除我方挂单量
++        assert!((ext.ask_px - 7266.859).abs() < 1e-6);
++        assert!((ext.ask_sz - (0.25583969 - 0.00825700)).abs() < 1e-6);
++    }
++}
+--- a/bulk-us500-mm/src/strategy/quote_engine.rs
++++ b/bulk-us500-mm/src/strategy/quote_engine.rs
+@@ -182,12 +182,27 @@
+     let raw_bid_l1 = tob.bid_px * (1.0 + (total_shift_bps - bid_edge_bps) / 10_000.0);
+     let raw_ask_l1 = tob.ask_px * (1.0 + (total_shift_bps + ask_edge_bps) / 10_000.0);
+ 
+-    // 4. 严格 Post-Only (ALO) 贴顶限位：买价严格 < ask，卖价严格 > bid（永不吃单撞盘）
+-    let mut bid_l1 = rules.round_bid_px(raw_bid_l1.min(tob.ask_px - rules.tick_size));
++    // 4. 严格 Post-Only (ALO) 限位 + 常规模式防自我抬价螺旋钳位：
++    // - 常规模式（非 ForceReduceOnly 且 !allow_improve_bbo_in_normal）：
++    //   买单硬钳位 <= 外部真买一（tob.bid_px），卖单硬钳位 >= 外部真卖一（tob.ask_px），
++    //   绝不允许 +skew 叠加在顶档上自我爬坡或被 8ms 抢跑机器人牵引压死点差。
++    // - 强制减仓模式（ForceReduceOnly）：允许贴近对手盘 1 tick 以加速卸仓（仍严格 ALO）。
++    let bid_upper_bound = if !force_flatten && !q_cfg.allow_improve_bbo_in_normal {
++        tob.bid_px.min(tob.ask_px - rules.tick_size)
++    } else {
++        tob.ask_px - rules.tick_size
++    };
++    let ask_lower_bound = if !force_flatten && !q_cfg.allow_improve_bbo_in_normal {
++        tob.ask_px.max(tob.bid_px + rules.tick_size)
++    } else {
++        tob.bid_px + rules.tick_size
++    };
++
++    let mut bid_l1 = rules.round_bid_px(raw_bid_l1.min(bid_upper_bound));
+     if bid_l1 >= tob.ask_px - 1e-12 {
+         bid_l1 = rules.round_bid_px(tob.ask_px - rules.tick_size);
+     }
+-    let mut ask_l1 = rules.round_ask_px(raw_ask_l1.max(tob.bid_px + rules.tick_size));
++    let mut ask_l1 = rules.round_ask_px(raw_ask_l1.max(ask_lower_bound));
+     if ask_l1 <= tob.bid_px + 1e-12 {
+         ask_l1 = rules.round_ask_px(tob.bid_px + rules.tick_size);
+     }
+@@ -402,6 +417,7 @@
+                 price_hysteresis_bps: 0.15,
+                 size_hysteresis_ratio: 0.15,
+                 allow_alo_slide: false,
++                allow_improve_bbo_in_normal: false,
+                 ref_basis_skew_weight: 0.0,
+             },
+             InventoryConfig {
+@@ -651,4 +667,68 @@
+         assert!(matches!(dec.bid_action, SideAction::Replace(_)));
+         assert!(matches!(dec.ask_action, SideAction::Replace(_)));
+     }
+-}
++
++    #[test]
++    fn normal_mode_never_steps_inside_external_bbo_preventing_ladder_spiral() {
++        let (q_cfg, i_cfg, rules) = test_cfgs();
++        // 复现 2026-12-07 12:53:44 现场：盘口 [7265.961, 7266.859] (1.236 bps)，持空仓 -$50 (q = -0.20 -> +0.16 bps skew)
++        let tob1 = TopOfBook {
++            bid_px: 7265.961,
++            bid_sz: 0.0749,
++            ask_px: 7266.859,
++            ask_sz: 0.2558,
++            mid_px: 7266.410,
++            spread_bps: 1.236,
++        };
++        let short_inv = InventoryState {
++            net_size: -50.0 / 7266.410,
++            avg_entry_px: 7266.410,
++            ..Default::default()
++        };
++
++        let (d1, h1) = compute_quotes(
++            &tob1,
++            &RefBasisState::default(),
++            &short_inv,
++            &rules,
++            &HysteresisState::default(),
++            &q_cfg,
++            &i_cfg,
++            QuoteMode::Normal,
++            0,
++        );
++
++        // 买单（减仓侧）硬钳位在外部真买一 7265.961，绝不跳到 7266.077 触发螺旋；
++        // 卖单（加仓侧）按库存偏斜上移外退 > 7266.859
++        match d1.bid_action {
++            SideAction::Replace(qs) => {
++                assert!((qs[0].price - 7265.961).abs() < 1e-9);
++            }
++            other => panic!("expected Replace on bid, got {:?}", other),
++        }
++        match d1.ask_action {
++            SideAction::Replace(qs) => {
++                assert!(qs[0].price > tob1.ask_px, "increasing side should retreat above ask BBO");
++            }
++            other => panic!("expected Replace on ask, got {:?}", other),
++        }
++
++        // 即使 8ms 抢跑机器人顶高 1 tick 到 7265.962，死区校验保持 Keep，彻底杜绝追价内卷
++        let tob2 = TopOfBook {
++            bid_px: 7265.962,
++            ..tob1
++        };
++        let (d2, _) = compute_quotes(
++            &tob2,
++            &RefBasisState::default(),
++            &short_inv,
++            &rules,
++            &h1,
++            &q_cfg,
++            &i_cfg,
++            QuoteMode::Normal,
++            0,
++        );
++        assert!(matches!(d2.bid_action, SideAction::Keep));
++    }
++}

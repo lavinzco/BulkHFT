@@ -2,7 +2,12 @@
 symbol = "US500-USD"
 rest_base_url = "https://mainnet-api1.bulk.trade/api/v1"
 ws_url = "wss://mainnet-ws1.bulk.trade"
-# 是否挂载只读 Hyperliquid HIP-3 xyz:SP500 作为慢基差与熔断参考（绝不作毫秒级快撤单源）
+# 慢基差与异常熔断只读参考源："lighter"（推荐，东京 P99 ~5.8ms，动态查 orderBookDetails）| "hyperliquid" | "none"
+ref_feed_source = "lighter"
+lighter_rest_details_url = "https://mainnet.zklighter.elliot.ai/api/v1/orderBookDetails"
+lighter_ws_url = "wss://mainnet.zklighter.elliot.ai/stream"
+lighter_ref_symbol = "US500"
+# 旧 Hyperliquid HIP-3 慢参考源配置（保留兼容；当 ref_feed_source = "hyperliquid" 时生效）
 enable_hl_ref = true
 hl_ws_url = "wss://api.hyperliquid.xyz/ws"
 hl_ref_coin = "xyz:SP500"
@@ -24,6 +29,8 @@ price_hysteresis_bps = 0.15
 size_hysteresis_ratio = 0.15
 # 沙盒默认严格 ALO（撞盘即拒）；开启 ALO_SLIDE 时强制以回报价回写本地状态
 allow_alo_slide = false
+# 常规报价模式下禁止跨入外部 BBO 内侧（默认 false，根治 250ms 自我抬价螺旋与 8ms 抢跑机器人联动）
+allow_improve_bbo_in_normal = false
 # 慢基差公允价偏移权重（0.0 = 纯作熔断不偏移，初期建议 0.0~0.25）
 ref_basis_skew_weight = 0.0
 
@@ -74,16 +81,3 @@ cancel_reserve_burst = 16.0
 ledger_dir = "logs"
 # 独立激励账本参数（仅作分开记录，绝不混入纯交易 PnL）
 est_maker_rebate_bps = 0.5
-
-[session]
-# 可选交易时段门控（默认 false，完全兼容旧 config.toml；开启后仅在窗口外暂停开新仓，仍允许 reduce_only 减仓）
-enabled = false
-# 时区支持："us_eastern"（美东自动夏令时 EST/EDT）、"est"（固定 UTC-5）、"utc"（固定 UTC+0）
-timezone = "us_eastern"
-# 为 false 时自动避开配置时区下的周六/周日休市薄盘
-allow_weekends = false
-# 允许新建仓的半开区间 [start, end)，格式 "HH:MM-HH:MM"（支持跨午夜；留空表示允许非周末全天）
-# 示例：美东正股核心时段，避开最毒的 15:00-16:00 尾盘（上海 04:00-05:00）
-allowed_windows = ["09:30-15:00"]
-# 可选黑名单窗口（优先级高于 allowed_windows），适合避开宏观数据或尾盘
-blocked_windows = ["15:00-16:00"]

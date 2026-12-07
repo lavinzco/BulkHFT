@@ -8,9 +8,8 @@ mod strategy;
 mod telemetry;
 
 use anyhow::Result;
-use chrono::Utc;
 use clap::Parser;
-use config::{AppConfig, Credentials};
+use config::{AppConfig, Credentials, RefFeedSource};
 use execution::{
     bulk_exec::{redact_pubkey_in_text, summarize_response_redacted, BulkExecutor, LiveOrder},
     signer::BulkSigner,
@@ -18,7 +17,8 @@ use execution::{
 use futures_util::{SinkExt, StreamExt};
 use marketdata::{
     hl_ref::{spawn_hl_ref_task, BasisTracker},
-    orderbook::LocalOrderBook,
+    lighter_ref::spawn_lighter_ref_task,
+    orderbook::{LocalOrderBook, TopOfBook},
 };
 use protocol::types::{
     BookPayload, FullAccountData, PublicTrade, WsCancelAllRejected, WsCancelOneRejected, WsFill,
@@ -203,6 +203,30 @@ fn resolve_flatten_exit(
     }
 }
 
+/// 提取用于报价与点差门控的真实外部盘口顶档：
+/// 始终先剔除本引擎自有活单；若剔除后某侧已无外部挂单：
+/// - 常规模式且仍有自有活单时返回 None（触发暂停/避免对着自己挂单循环抬价）
+/// - 强制减仓或空活单时安全回退到完整盘口顶档
+fn quote_tob_for_cycle(
+    book: &LocalOrderBook,
+    live_orders: &std::collections::HashMap<String, LiveOrder>,
+    quote_mode: QuoteMode,
+) -> Option<TopOfBook> {
+    if live_orders.is_empty() {
+        return book.top_of_book();
+    }
+    let ext = book.top_of_book_excluding(
+        live_orders
+            .values()
+            .map(|o| (o.is_buy, o.price, o.remaining_abs_sz)),
+    );
+    match ext {
+        Some(tob) => Some(tob),
+        None if quote_mode == QuoteMode::ForceReduceOnly => book.top_of_book(),
+        None => None,
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -234,23 +258,29 @@ async fn main() -> Result<()> {
     }
 
     let (rules, _) = exec.fetch_market_rules().await?;
+    let ref_feed = cfg.exchange.effective_ref_feed();
     tracing::info!(
         ?rules,
         symbol = %cfg.exchange.symbol,
+        ?ref_feed,
+        lighter_ref_symbol = %cfg.exchange.lighter_ref_symbol,
+        allow_improve_bbo_in_normal = cfg.quote.allow_improve_bbo_in_normal,
         max_open_orders,
         snapshot_jump_limit_usd,
-        session_gate_enabled = cfg.session.enabled,
-        session_timezone = ?cfg.session.timezone,
         "live sandbox engine starting"
     );
 
-    let hl_rx = if cfg.exchange.enable_hl_ref {
-        Some(spawn_hl_ref_task(
+    let ref_rx = match ref_feed {
+        RefFeedSource::Lighter => Some(spawn_lighter_ref_task(
+            cfg.exchange.lighter_rest_details_url.clone(),
+            cfg.exchange.lighter_ws_url.clone(),
+            cfg.exchange.lighter_ref_symbol.clone(),
+        )),
+        RefFeedSource::Hyperliquid => Some(spawn_hl_ref_task(
             cfg.exchange.hl_ws_url.clone(),
             cfg.exchange.hl_ref_coin.clone(),
-        ))
-    } else {
-        None
+        )),
+        RefFeedSource::None => None,
     };
 
     let mut book = LocalOrderBook::new();
@@ -264,7 +294,6 @@ async fn main() -> Result<()> {
     let mut ref_basis = RefBasisState::default();
     let mut hyst = HysteresisState::default();
     let mut in_flatten_mode = false;
-    let mut last_session_open: Option<bool> = None;
     let mut pending_jump_reconcile = false;
     let mut last_rest_reconcile_attempt: Option<Instant> = None;
 
@@ -387,7 +416,7 @@ async fn main() -> Result<()> {
 
                     if let Some(tob) = book.top_of_book() {
                         ledger.poll_markouts(now, tob.mid_px);
-                        if let Some(rx) = &hl_rx {
+                        if let Some(rx) = &ref_rx {
                             ref_basis = basis_tracker.update(tob.mid_px, *rx.borrow(), now);
                         }
                     }
@@ -661,22 +690,14 @@ async fn main() -> Result<()> {
                         continue;
                     }
 
-                    let Some(tob) = book.top_of_book() else { continue };
-                    let now_utc = Utc::now();
-                    let session_open = cfg.session.is_open_at(now_utc);
-                    if cfg.session.enabled && last_session_open != Some(session_open) {
-                        let local_now = cfg.session.to_local(now_utc);
-                        tracing::info!(
-                            symbol = %cfg.exchange.symbol,
-                            session_open,
-                            timezone = ?cfg.session.timezone,
-                            local_time = %local_now.to_rfc3339(),
-                            net_size = inv.net_size,
-                            "trading session gate state changed"
-                        );
-                        last_session_open = Some(session_open);
-                    }
-
+                    // 剔除自有活单后的外部真 BBO（防止把自己的顶档挂单当成市场价）
+                    let Some(tob) = quote_tob_for_cycle(&book, &exec.live_orders, quote_mode) else {
+                        if !exec.live_orders.is_empty() {
+                            let _ = exec.cancel_all_rest("no_external_bbo_excluding_own_orders").await;
+                            hyst = HysteresisState::default();
+                        }
+                        continue;
+                    };
                     let (decision, next_hyst) = compute_quotes(
                         &tob,
                         &ref_basis,
@@ -686,7 +707,6 @@ async fn main() -> Result<()> {
                         &cfg.quote,
                         &cfg.inventory,
                         quote_mode,
-                        session_open,
                         now_unix_ns(),
                     );
                     hyst = next_hyst;
@@ -735,12 +755,7 @@ async fn main() -> Result<()> {
 
                     if !cancel_oids.is_empty() || !new_quotes.is_empty() {
                         match exec
-                            .execute_batch_quote_with_mid(
-                                cancel_oids,
-                                new_quotes,
-                                cfg.quote.allow_alo_slide,
-                                Some(tob.mid_px),
-                            )
+                            .execute_batch_quote(cancel_oids, new_quotes, cfg.quote.allow_alo_slide)
                             .await
                         {
                             Ok(Some((_, _, rtt_ms))) => ledger.record_rtt(rtt_ms),
@@ -838,7 +853,6 @@ fn apply_ws_order_update(
                 exec.live_orders.remove(&ou.oid);
             } else {
                 let is_buy = ou.is_buy();
-                let mid_at_quote = exec.quote_mid_for_order(&ou.oid);
                 exec.live_orders.insert(
                     ou.oid.clone(),
                     LiveOrder {
@@ -846,7 +860,6 @@ fn apply_ws_order_update(
                         is_buy,
                         price: ou.px,
                         remaining_abs_sz: ou.sz.abs(),
-                        mid_at_quote,
                     },
                 );
             }
@@ -867,7 +880,6 @@ fn apply_ws_fill(
     symbol: &str,
     now: Instant,
     book: &LocalOrderBook,
-    exec: &BulkExecutor,
     inv: &mut InventoryState,
     ledger: &mut DualLedger,
 ) {
@@ -885,8 +897,7 @@ fn apply_ws_fill(
                 return;
             }
             let mid = book.top_of_book().map(|t| t.mid_px).unwrap_or(fill.price);
-            let mid_at_quote = exec.quote_mid_for_order(&fill.order_id);
-            if ledger.on_fill(&fill, mid, mid_at_quote, now) {
+            if ledger.on_fill(&fill, mid, now) {
                 let delta = if fill.is_buy {
                     fill.size.abs()
                 } else {
@@ -1206,7 +1217,7 @@ fn handle_ws_message(
                     }
                     "fill" => {
                         handled = true;
-                        apply_ws_fill(d, symbol, now, book, exec, inv, ledger);
+                        apply_ws_fill(d, symbol, now, book, inv, ledger);
                     }
                     "positionUpdate" => {
                         handled = true;
@@ -1266,12 +1277,12 @@ fn handle_ws_message(
 
                 if let Some(fill_val) = d.get("fill") {
                     handled = true;
-                    apply_ws_fill(fill_val, symbol, now, book, exec, inv, ledger);
+                    apply_ws_fill(fill_val, symbol, now, book, inv, ledger);
                 }
                 if let Some(arr) = d.get("fills").and_then(Value::as_array) {
                     handled = true;
                     for item in arr {
-                        apply_ws_fill(item, symbol, now, book, exec, inv, ledger);
+                        apply_ws_fill(item, symbol, now, book, inv, ledger);
                     }
                 }
 
@@ -1321,6 +1332,10 @@ mod tests {
             symbol: "US500-USD".into(),
             rest_base_url: "http://127.0.0.1:9".into(),
             ws_url: "ws://127.0.0.1:9".into(),
+            ref_feed_source: Some(RefFeedSource::None),
+            lighter_rest_details_url: "http://127.0.0.1:9".into(),
+            lighter_ws_url: "ws://127.0.0.1:9".into(),
+            lighter_ref_symbol: "US500".into(),
             enable_hl_ref: false,
             hl_ws_url: "ws://127.0.0.1:9".into(),
             hl_ref_coin: "xyz:SP500".into(),
@@ -1738,100 +1753,48 @@ mod tests {
     }
 
     #[test]
-    fn ws_fill_records_mid_at_quote_even_when_order_update_filled_arrives_first() {
+    fn quote_tob_for_cycle_strips_own_top_order_and_returns_none_if_only_self_remains() {
         let (mut exec, _guard, mut book, now) = test_components();
-        let tmp_dir = std::env::temp_dir().join(format!(
-            "bulk_us500_ws_mid_quote_test_{}",
-            now_unix_ns()
-        ));
-        let mut ledger = DualLedger::new(tmp_dir.to_str().unwrap(), 0.5).unwrap();
-        let mut inv = InventoryState::default();
-        let mut got_snap = false;
-        let mut pending_jump = false;
-        let mut latest_equity = 300.0;
-
-        // 1. 挂单时本地中价为 7350.25，HTTP 回执返回 resting
-        let raw_ack = json!({
-            "status": "ok",
-            "response": {
-                "type": "order",
-                "data": { "statuses": [ { "resting": { "oid": "oid_race_1" } } ] }
-            }
-        });
-        let resp: protocol::types::OrderResponse = serde_json::from_value(raw_ack.clone()).unwrap();
-        let q = strategy::quote_engine::DesiredQuote {
-            is_buy: true,
-            price: 7350.0,
-            size: 0.008,
-            reduce_only: false,
-        };
-        exec.apply_batch_order_response_with_mid(&[], &[q], Some(7350.25), &resp, &raw_ack);
-
-        // 2. 模拟扫单先经 l2Snapshot 把本地中价打到 7350.0，且 orderUpdate:filled 先把活单移除
         book.apply_snapshot(
             &BookPayload {
                 symbol: Some("US500-USD".into()),
                 timestamp: 2000,
                 levels: [
-                    vec![RawBookLevel::Arr(7349.95, 5.0)],
-                    vec![RawBookLevel::Arr(7350.05, 5.0)],
+                    vec![
+                        RawBookLevel::Arr(7266.077, 0.008257),
+                        RawBookLevel::Arr(7265.961, 0.074900),
+                    ],
+                    vec![RawBookLevel::Arr(7266.859, 0.255800)],
                 ],
             },
             now,
         );
-        let ou_env = json!({
-            "type": "account",
-            "data": {
-                "type": "orderUpdate",
-                "oid": "oid_race_1",
-                "sym": "US500-USD",
-                "px": 7350.0,
-                "origSz": 0.008,
-                "sz": 0.0,
-                "fillSz": 0.008,
-                "status": "filled",
-                "iso": false
-            }
-        });
-        handle_ws_message(
-            &ou_env, "US500-USD", now, 180.0, 287.5,
-            &mut book, &mut exec, &mut inv, &mut ledger,
-            &mut got_snap, &mut pending_jump, &mut latest_equity,
+        exec.live_orders.insert(
+            "own_bid".into(),
+            LiveOrder {
+                oid: "own_bid".into(),
+                is_buy: true,
+                price: 7266.077,
+                remaining_abs_sz: 0.008257,
+            },
         );
-        assert!(exec.live_orders.is_empty());
+        let tob = quote_tob_for_cycle(&book, &exec.live_orders, QuoteMode::Normal).unwrap();
+        assert!((tob.bid_px - 7265.961).abs() < 1e-6);
 
-        // 3. 随后 WS fill 到达：账本依然准确记录 mid_at_quote = 7350.25
-        let fill_env = json!({
-            "type": "account",
-            "data": {
-                "type": "fill",
-                "tradeId": "999:1",
-                "symbol": "US500-USD",
-                "orderId": "oid_race_1",
-                "price": 7350.0,
-                "size": 0.008,
-                "fee": 0.0,
-                "isBuy": true,
-                "reasonCode": 0,
-                "timestamp": 1796389105048040133_u64,
-                "maker": true,
-                "iso": false
-            }
-        });
-        handle_ws_message(
-            &fill_env, "US500-USD", now, 180.0, 287.5,
-            &mut book, &mut exec, &mut inv, &mut ledger,
-            &mut got_snap, &mut pending_jump, &mut latest_equity,
+        // 若全买盘只剩自己挂单 -> Normal 模式返回 None（避免对着自己定价）
+        book.apply_snapshot(
+            &BookPayload {
+                symbol: Some("US500-USD".into()),
+                timestamp: 3000,
+                levels: [
+                    vec![RawBookLevel::Arr(7266.077, 0.008257)],
+                    vec![RawBookLevel::Arr(7266.859, 0.255800)],
+                ],
+            },
+            now,
         );
-
-        let entries: Vec<_> = std::fs::read_dir(&tmp_dir).unwrap().collect();
-        let log_file = entries[0].as_ref().unwrap().path();
-        let line = std::fs::read_to_string(log_file).unwrap();
-        let v: Value = serde_json::from_str(line.trim()).unwrap();
-        assert!((v["mid_at_quote"].as_f64().unwrap() - 7350.25).abs() < 1e-9);
-        assert!((v["mid_at_fill"].as_f64().unwrap() - 7350.0).abs() < 1e-9);
-        assert!(v["quote_spread_capture_bps"].as_f64().unwrap() > 0.30);
-
-        let _ = std::fs::remove_dir_all(&tmp_dir);
+        assert!(quote_tob_for_cycle(&book, &exec.live_orders, QuoteMode::Normal).is_none());
+        // ForceReduceOnly 仍可安全回退到完整盘口顶档
+        assert!(quote_tob_for_cycle(&book, &exec.live_orders, QuoteMode::ForceReduceOnly).is_some());
     }
 }

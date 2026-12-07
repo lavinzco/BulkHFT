@@ -189,6 +189,67 @@ impl LocalOrderBook {
         })
     }
 
+    /// 剔除自有挂单后的真实外部盘口顶档（用于定价与点差门控，防止引擎把自己的挂单当成市场价）。
+    /// `own_orders` 元素为 `(is_buy, price, remaining_abs_sz)`。
+    pub fn top_of_book_excluding<I>(&self, own_orders: I) -> Option<TopOfBook>
+    where
+        I: IntoIterator<Item = (bool, f64, f64)>,
+    {
+        if !self.initialized {
+            return None;
+        }
+        let mut own_bids: Vec<(i64, f64)> = Vec::new();
+        let mut own_asks: Vec<(i64, f64)> = Vec::new();
+        for (is_buy, px, sz) in own_orders {
+            if px <= 0.0 || sz <= 0.0 || !px.is_finite() || !sz.is_finite() {
+                continue;
+            }
+            let k = to_px_key(px);
+            let target = if is_buy { &mut own_bids } else { &mut own_asks };
+            if let Some(entry) = target.iter_mut().find(|(ek, _)| *ek == k) {
+                entry.1 += sz;
+            } else {
+                target.push((k, sz));
+            }
+        }
+
+        let (best_bid_k, bid_sz) = self.bids.iter().rev().find_map(|(&k, &sz)| {
+            let own = own_bids
+                .iter()
+                .find(|(ek, _)| *ek == k)
+                .map(|(_, s)| *s)
+                .unwrap_or(0.0);
+            let ext = sz - own;
+            (ext > 1e-9).then_some((k, ext))
+        })?;
+
+        let (best_ask_k, ask_sz) = self.asks.iter().find_map(|(&k, &sz)| {
+            let own = own_asks
+                .iter()
+                .find(|(ek, _)| *ek == k)
+                .map(|(_, s)| *s)
+                .unwrap_or(0.0);
+            let ext = sz - own;
+            (ext > 1e-9).then_some((k, ext))
+        })?;
+
+        if best_bid_k >= best_ask_k {
+            return None;
+        }
+        let bid_px = from_px_key(best_bid_k);
+        let ask_px = from_px_key(best_ask_k);
+        let mid_px = 0.5 * (bid_px + ask_px);
+        let spread_bps = ((ask_px - bid_px) / mid_px) * 10_000.0;
+        Some(TopOfBook {
+            bid_px,
+            bid_sz,
+            ask_px,
+            ask_sz,
+            mid_px,
+            spread_bps,
+        })
+    }
+
     /// 计算最近 window 内的最大中价振幅（bps）
     pub fn max_jump_bps(&self, now: Instant, window: Duration) -> f64 {
         let cutoff = now.checked_sub(window).unwrap_or(now);
@@ -251,5 +312,40 @@ mod tests {
 
         // 之后再收到相同 timestamp=200 且期间无 delta 的冻结重复帧，应安全跳过
         assert!(!ob.apply_snapshot(&snap(200, 7350.0, 7351.0), t0 + Duration::from_millis(250)));
+    }
+
+    #[test]
+    fn top_of_book_excluding_strips_own_solo_top_level_and_retains_shared_level() {
+        let mut ob = LocalOrderBook::new();
+        let t0 = Instant::now();
+        ob.apply_snapshot(
+            &BookPayload {
+                symbol: Some("US500-USD".into()),
+                timestamp: 100,
+                levels: [
+                    vec![
+                        RawBookLevel::Arr(7266.077, 0.00825756), // 仅我方 $60 买单
+                        RawBookLevel::Arr(7265.961, 0.0749007),  // 真实外部买一
+                    ],
+                    vec![
+                        RawBookLevel::Arr(7266.859, 0.25583969), // 共享卖一（我方 0.008 + 外部 0.247）
+                    ],
+                ],
+            },
+            t0,
+        );
+
+        let ext = ob
+            .top_of_book_excluding([
+                (true, 7266.077, 0.00825756),
+                (false, 7266.859, 0.00825700),
+            ])
+            .unwrap();
+        // 剔除我方独挂顶档后，买一准确回落到外部真买一 7265.961
+        assert!((ext.bid_px - 7265.961).abs() < 1e-6);
+        assert!((ext.bid_sz - 0.0749007).abs() < 1e-6);
+        // 共享卖一保留，仅扣除我方挂单量
+        assert!((ext.ask_px - 7266.859).abs() < 1e-6);
+        assert!((ext.ask_sz - (0.25583969 - 0.00825700)).abs() < 1e-6);
     }
 }
