@@ -7,11 +7,9 @@ use crate::strategy::quote_engine::DesiredQuote;
 use anyhow::{Context, Result};
 use reqwest::Client;
 use serde_json::{json, Value};
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-
-const MAX_RECENT_QUOTE_MIDS: usize = 1024;
 
 #[derive(Debug, Clone)]
 pub struct LiveOrder {
@@ -19,8 +17,6 @@ pub struct LiveOrder {
     pub is_buy: bool,
     pub price: f64,
     pub remaining_abs_sz: f64,
-    /// 下单报价时的本地盘口中价（用于消除 l2Delta 抢跑 fill 的 SC 测量误差）
-    pub mid_at_quote: Option<f64>,
 }
 
 pub struct TokenBucket {
@@ -141,9 +137,6 @@ pub struct BulkExecutor {
     quote_bucket: TokenBucket,
     cancel_bucket: TokenBucket,
     pub live_orders: HashMap<String, LiveOrder>,
-    /// 有界 ring 缓存：保留最近 1024 笔由本引擎发出订单的 mid_at_quote，防止 orderUpdate:filled 先于 fill 到达导致缺失
-    recent_quote_mids: HashMap<String, f64>,
-    recent_quote_mid_order: VecDeque<String>,
     /// 挂单状态是否未与交易所同步（为 true 时禁止发送新的普通报价，仅允许 cancel_all 与 REST 对账）
     orders_unsynced: bool,
     unsynced_reason: Option<&'static str>,
@@ -177,8 +170,6 @@ impl BulkExecutor {
                 risk_cfg.cancel_reserve_burst,
             ),
             live_orders: HashMap::new(),
-            recent_quote_mids: HashMap::with_capacity(MAX_RECENT_QUOTE_MIDS),
-            recent_quote_mid_order: VecDeque::with_capacity(MAX_RECENT_QUOTE_MIDS),
             orders_unsynced: false,
             unsynced_reason: None,
             observed_exchange_open_orders: 0,
@@ -219,29 +210,6 @@ impl BulkExecutor {
     /// 未同步或挂单超限时严格禁止新挂单
     pub fn can_submit_new_quotes(&self) -> bool {
         !self.orders_unsynced && !self.is_open_order_cap_exceeded()
-    }
-
-    pub fn record_quote_mid(&mut self, oid: &str, mid_at_quote: f64) {
-        if oid.is_empty() || !mid_at_quote.is_finite() || mid_at_quote <= 0.0 {
-            return;
-        }
-        if !self.recent_quote_mids.contains_key(oid) {
-            self.recent_quote_mid_order.push_back(oid.to_string());
-        }
-        self.recent_quote_mids.insert(oid.to_string(), mid_at_quote);
-        while self.recent_quote_mid_order.len() > MAX_RECENT_QUOTE_MIDS {
-            if let Some(evicted) = self.recent_quote_mid_order.pop_front() {
-                self.recent_quote_mids.remove(&evicted);
-            }
-        }
-    }
-
-    /// 查询订单对应的报价时盘口中价（优先活单缓存，其次最近 1024 笔有界历史缓存）
-    pub fn quote_mid_for_order(&self, oid: &str) -> Option<f64> {
-        self.live_orders
-            .get(oid)
-            .and_then(|o| o.mid_at_quote)
-            .or_else(|| self.recent_quote_mids.get(oid).copied())
     }
 
     /// 启动时动态获取 /exchangeInfo 合约精度，禁止写死 tickSize / stepSize / minNotional
@@ -313,7 +281,6 @@ impl BulkExecutor {
         self.live_orders.clear();
         for o in &account.open_orders {
             if o.symbol == self.symbol {
-                let mid_at_quote = self.recent_quote_mids.get(&o.order_id).copied();
                 self.live_orders.insert(
                     o.order_id.clone(),
                     LiveOrder {
@@ -321,7 +288,6 @@ impl BulkExecutor {
                         is_buy: !o.size.is_sell(),
                         price: o.price,
                         remaining_abs_sz: o.size.abs(),
-                        mid_at_quote,
                     },
                 );
             }
@@ -393,17 +359,6 @@ impl BulkExecutor {
         &mut self,
         cancel_oids: &[String],
         new_quotes: &[DesiredQuote],
-        resp: &OrderResponse,
-        raw: &Value,
-    ) {
-        self.apply_batch_order_response_with_mid(cancel_oids, new_quotes, None, resp, raw);
-    }
-
-    pub fn apply_batch_order_response_with_mid(
-        &mut self,
-        cancel_oids: &[String],
-        new_quotes: &[DesiredQuote],
-        mid_at_quote: Option<f64>,
         resp: &OrderResponse,
         raw: &Value,
     ) {
@@ -486,9 +441,6 @@ impl BulkExecutor {
                             Some(rsz) if rsz.abs() > 0.0 => (!rsz.is_sell(), rsz.abs()),
                             _ => (q.is_buy, q.size),
                         };
-                        if let Some(mq) = mid_at_quote {
-                            self.record_quote_mid(&oid, mq);
-                        }
                         self.live_orders.insert(
                             oid.clone(),
                             LiveOrder {
@@ -496,7 +448,6 @@ impl BulkExecutor {
                                 is_buy,
                                 price: q.price,
                                 remaining_abs_sz,
-                                mid_at_quote,
                             },
                         );
                     }
@@ -515,9 +466,6 @@ impl BulkExecutor {
                         } else {
                             (q.is_buy, q.size)
                         };
-                        if let Some(mq) = mid_at_quote {
-                            self.record_quote_mid(&oid, mq);
-                        }
                         self.live_orders.insert(
                             oid.clone(),
                             LiveOrder {
@@ -525,7 +473,6 @@ impl BulkExecutor {
                                 is_buy,
                                 price: q.price,
                                 remaining_abs_sz,
-                                mid_at_quote,
                             },
                         );
                     }
@@ -539,9 +486,6 @@ impl BulkExecutor {
                             Some(nsz) if nsz.abs() > 0.0 => (!nsz.is_sell(), nsz.abs()),
                             _ => (q.is_buy, q.size),
                         };
-                        if let Some(mq) = mid_at_quote {
-                            self.record_quote_mid(&oid, mq);
-                        }
                         self.live_orders.insert(
                             oid.clone(),
                             LiveOrder {
@@ -549,7 +493,6 @@ impl BulkExecutor {
                                 is_buy,
                                 price: q.price,
                                 remaining_abs_sz,
-                                mid_at_quote,
                             },
                         );
                     }
@@ -559,9 +502,6 @@ impl BulkExecutor {
                         unexpected_or_missing_oid = true;
                     } else {
                         live_parsed += 1;
-                        if let Some(mq) = mid_at_quote {
-                            self.record_quote_mid(&oid, mq);
-                        }
                         self.live_orders.insert(
                             oid.clone(),
                             LiveOrder {
@@ -569,7 +509,6 @@ impl BulkExecutor {
                                 is_buy: q.is_buy,
                                 price: q.price,
                                 remaining_abs_sz: q.size,
-                                mid_at_quote,
                             },
                         );
                     }
@@ -603,9 +542,6 @@ impl BulkExecutor {
                     tracing::warn!(%oid, ?reason, "order rejected by exchange");
                 }
                 OrderActionStatus::Filled { oid, .. } => {
-                    if let Some(mq) = mid_at_quote {
-                        self.record_quote_mid(&oid, mq);
-                    }
                     known_non_resting += 1;
                     tracing::debug!(%oid, "order filled immediately");
                 }
@@ -648,18 +584,6 @@ impl BulkExecutor {
         cancel_oids: Vec<String>,
         new_quotes: Vec<DesiredQuote>,
         allow_alo_slide: bool,
-    ) -> Result<Option<(OrderResponse, Value, f64)>> {
-        self.execute_batch_quote_with_mid(cancel_oids, new_quotes, allow_alo_slide, None)
-            .await
-    }
-
-    /// 带报价瞬时中价记录的批量改单，供 DualLedger 精确核算 quote_spread_capture_bps
-    pub async fn execute_batch_quote_with_mid(
-        &mut self,
-        cancel_oids: Vec<String>,
-        new_quotes: Vec<DesiredQuote>,
-        allow_alo_slide: bool,
-        mid_at_quote: Option<f64>,
     ) -> Result<Option<(OrderResponse, Value, f64)>> {
         if !new_quotes.is_empty() && !self.can_submit_new_quotes() {
             tracing::warn!(
@@ -712,7 +636,7 @@ impl BulkExecutor {
             }
         };
 
-        self.apply_batch_order_response_with_mid(&cancel_oids, &new_quotes, mid_at_quote, &resp, &raw);
+        self.apply_batch_order_response(&cancel_oids, &new_quotes, &resp, &raw);
         Ok(Some((resp, raw, rtt_ms)))
     }
 
@@ -765,7 +689,7 @@ impl BulkExecutor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::Credentials;
+    use crate::config::{Credentials, RefFeedSource};
     use crate::protocol::types::{AccountMargin, AccountOpenOrder, SignedQty};
 
     fn test_executor(max_open_orders: usize) -> BulkExecutor {
@@ -773,6 +697,10 @@ mod tests {
             symbol: "US500-USD".into(),
             rest_base_url: "http://127.0.0.1:9".into(),
             ws_url: "ws://127.0.0.1:9".into(),
+            ref_feed_source: Some(RefFeedSource::None),
+            lighter_rest_details_url: "http://127.0.0.1:9".into(),
+            lighter_ws_url: "ws://127.0.0.1:9".into(),
+            lighter_ref_symbol: "US500".into(),
             enable_hl_ref: false,
             hl_ws_url: "ws://127.0.0.1:9".into(),
             hl_ref_coin: "xyz:SP500".into(),
@@ -878,7 +806,6 @@ mod tests {
                 is_buy: true,
                 price: 7349.0,
                 remaining_abs_sz: 0.01,
-                mid_at_quote: None,
             },
         );
         exec.mark_orders_unsynced("ws_snapshot_fewer_open_orders");
@@ -1011,32 +938,5 @@ mod tests {
         let s = summarize_response_redacted(&raw);
         assert!(!s.contains("FakeBase58Pubkey1234567890abcdef"));
         assert!(s.contains("for pubkey: <REDACTED>"));
-    }
-
-    #[test]
-    fn mid_at_quote_persists_across_live_order_removal_and_is_bounded() {
-        let mut exec = test_executor(4);
-        let q = sample_quote(true);
-        let raw = json!({
-            "status": "ok",
-            "response": {
-                "type": "order",
-                "data": { "statuses": [ { "resting": { "oid": "oid_mid_test" } } ] }
-            }
-        });
-        let resp: OrderResponse = serde_json::from_value(raw.clone()).unwrap();
-        exec.apply_batch_order_response_with_mid(&[], &[q], Some(7350.25), &resp, &raw);
-        assert_eq!(exec.quote_mid_for_order("oid_mid_test"), Some(7350.25));
-
-        // 模拟 orderUpdate:filled 先于 WS fill 到达并移除活单：仍应查得到 mid_at_quote
-        exec.live_orders.remove("oid_mid_test");
-        assert_eq!(exec.quote_mid_for_order("oid_mid_test"), Some(7350.25));
-
-        // 验证有界缓存不会无限增长
-        for i in 0..(MAX_RECENT_QUOTE_MIDS + 10) {
-            exec.record_quote_mid(&format!("ring_{i}"), 7350.0 + i as f64 * 0.01);
-        }
-        assert_eq!(exec.recent_quote_mids.len(), MAX_RECENT_QUOTE_MIDS);
-        assert!(exec.quote_mid_for_order("oid_mid_test").is_none());
     }
 }
