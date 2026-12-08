@@ -33,6 +33,10 @@ allow_alo_slide = false
 allow_improve_bbo_in_normal = false
 # 慢基差公允价偏移权重（0.0 = 纯作熔断不偏移，初期建议 0.0~0.25）
 ref_basis_skew_weight = 0.0
+# 美东开盘首小时（09:30-10:30 ET，自动 EST/EDT）防毒：抬高最小点差并加双边 edge
+open_hour_defense_enabled = true
+open_hour_min_spread_bps = 0.80
+open_hour_extra_edge_bps = 0.20
 
 [inventory]
 # 单币最大净库存硬上限（USD，约 0.6x~0.8x 沙盒本金）
@@ -45,6 +49,10 @@ soft_cap_ratio = 0.70
 base_skew_bps_at_full = 0.80
 # 硬上限强制减仓模式下额外主动偏斜（bps，仍严格 ALO post-only，绝不撞盘吃单）
 flatten_extra_skew_bps = 0.30
+# 744430 非对称库存退避：|q| 从 start_ratio 线性加宽到 soft_cap，只退加仓侧
+asym_retreat_start_ratio = 0.20
+asym_retreat_min_bps = 0.20
+asym_retreat_max_bps = 0.60
 # 多头持仓老化阈值（秒）：因 BULK 多头每小时付 +0.125 bps 资金费，超时加速出清
 long_aging_start_secs = 900
 # 超过老化阈值后，每分钟额外施加的卖侧偏斜（bps/min）
@@ -60,9 +68,22 @@ ws_stale_timeout_ms = 1500
 vol_jump_window_ms = 1000
 vol_jump_halt_bps = 5.0
 vol_jump_cooldown_secs = 15
-# 外部慢参考 60s EMA 基差残差熔断阈值（bps）
-ref_basis_ema_secs = 60.0
+# 外部慢参考 EMA 基差（秒）。残差 = raw - ema，raw = (ref_mid - bulk_mid) / bulk_mid * 1e4
+ref_basis_ema_secs = 120.0
+ref_basis_warmup_secs = 60
+ref_basis_deadband_bps = 0.6
+ref_basis_retreat_trigger_bps = 1.5
+ref_basis_retreat_bps = 0.8
+# 残差绝对值超过此阈值进入 CancelAllCooldown（参考源不健康时不熔断）
 ref_basis_dev_halt_bps = 5.0
+# Lighter 双窗口单侧门控：快窗撤毒侧，慢窗先退边再撤
+lighter_fast_window_ms = 200
+lighter_fast_cancel_bps = 2.0
+lighter_slow_window_ms = 1000
+lighter_slow_retreat_bps = 2.0
+lighter_slow_retreat_edge_bps = 1.0
+lighter_slow_cancel_bps = 3.0
+lighter_one_sided_cooldown_ms = 1000
 # 硬上限强制减仓超时（秒）：超时仍高于硬上限阈值则升级为 CancelAllHardHalt
 flatten_timeout_secs = 120
 # 强制减仓模式周期性状态日志间隔（秒）

@@ -5,7 +5,8 @@ use crate::protocol::types::MarketRules;
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RefBasisState {
     pub ref_mid: Option<f64>,
-    /// raw_basis_bps = (bulk_mid - xyz_mid) / xyz_mid * 10_000
+    /// raw_basis_bps = (ref_mid - bulk_mid) / bulk_mid * 10_000
+    /// residual > 0 表示参考公允相对 EMA 偏高
     pub raw_basis_bps: f64,
     pub ema_basis_bps: f64,
     pub residual_bps: f64,
@@ -73,6 +74,55 @@ pub enum SideAction {
     Replace(Vec<DesiredQuote>),
 }
 
+/// 开盘防毒、Lighter 单侧暂停与基差退避参数。`Default` 关闭开盘标记与暂停，基差退避用方案 1.5 默认阈值。
+#[derive(Debug, Clone, Copy)]
+pub struct QuoteDefense {
+    pub is_open_hour: bool,
+    pub pause_bid: bool,
+    pub pause_ask: bool,
+    pub lighter_extra_bid_edge_bps: f64,
+    pub lighter_extra_ask_edge_bps: f64,
+    pub basis_deadband_bps: f64,
+    pub basis_retreat_trigger_bps: f64,
+    pub basis_retreat_bps: f64,
+}
+
+impl Default for QuoteDefense {
+    fn default() -> Self {
+        Self {
+            is_open_hour: false,
+            pause_bid: false,
+            pause_ask: false,
+            lighter_extra_bid_edge_bps: 0.0,
+            lighter_extra_ask_edge_bps: 0.0,
+            basis_deadband_bps: 0.6,
+            basis_retreat_trigger_bps: 1.5,
+            basis_retreat_bps: 0.8,
+        }
+    }
+}
+
+/// residual > 0 退卖侧，residual < 0 退买侧。未预热、死区内或未达触发阈值时为 (0, 0)。
+pub fn residual_retreat_edges(
+    state: &RefBasisState,
+    deadband_bps: f64,
+    retreat_trigger_bps: f64,
+    retreat_bps: f64,
+) -> (f64, f64) {
+    if !state.healthy || retreat_bps <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let res = state.residual_bps;
+    if res.abs() < deadband_bps || res.abs() < retreat_trigger_bps {
+        return (0.0, 0.0);
+    }
+    if res > 0.0 {
+        (0.0, retreat_bps)
+    } else {
+        (retreat_bps, 0.0)
+    }
+}
+
 /// 纯函数报价器：零副作用、强校验永不交叉盘口
 #[allow(clippy::too_many_arguments)]
 pub fn compute_quotes(
@@ -86,13 +136,48 @@ pub fn compute_quotes(
     mode: QuoteMode,
     now_ns: u64,
 ) -> (QuoteDecision, HysteresisState) {
+    compute_quotes_with_defense(
+        tob,
+        ref_basis,
+        inv,
+        rules,
+        hyst,
+        q_cfg,
+        i_cfg,
+        mode,
+        &QuoteDefense::default(),
+        now_ns,
+    )
+}
+
+/// 方案 1.5：开盘首小时防毒 + 744430 非对称库存退避 + 基差残差单侧退避 + Lighter 慢窗退边。
+/// 常规模式硬钳位仍不跨入外部 BBO 内侧。
+#[allow(clippy::too_many_arguments)]
+pub fn compute_quotes_with_defense(
+    tob: &TopOfBook,
+    ref_basis: &RefBasisState,
+    inv: &InventoryState,
+    rules: &MarketRules,
+    hyst: &HysteresisState,
+    q_cfg: &QuoteConfig,
+    i_cfg: &InventoryConfig,
+    mode: QuoteMode,
+    defense: &QuoteDefense,
+    now_ns: u64,
+) -> (QuoteDecision, HysteresisState) {
     let mut next_hyst = hyst.clone();
     let net_notional = inv.net_size * tob.mid_px;
     let inv_ratio = (net_notional / i_cfg.hard_cap_usd).clamp(-1.5, 1.5);
     let force_flatten = mode == QuoteMode::ForceReduceOnly;
+    let open_hour_active = defense.is_open_hour && q_cfg.open_hour_defense_enabled;
+    let eff_min_spread_bps = if open_hour_active {
+        q_cfg.min_spread_bps.max(q_cfg.open_hour_min_spread_bps)
+    } else {
+        q_cfg.min_spread_bps
+    };
 
     // 1. 决定允许挂单的方向与 reduce_only 标记
-    let spread_ok = tob.spread_bps >= q_cfg.min_spread_bps;
+    let spread_ok = tob.spread_bps >= eff_min_spread_bps;
     let mut allow_bid;
     let mut allow_ask;
     let mut bid_reduce_only = false;
@@ -136,6 +221,14 @@ pub fn compute_quotes(
             allow_bid = true;
             bid_reduce_only = true;
         }
+
+        // Lighter 快/慢窗毒性：只停毒侧，不动另一侧。强制减仓时不打断卸仓。
+        if defense.pause_bid {
+            allow_bid = false;
+        }
+        if defense.pause_ask {
+            allow_ask = false;
+        }
     }
 
     // 3. 库存偏斜 + 多头持仓老化衰减（防 +0.125 bps/h 资金费侵蚀）+ 硬上限减仓主动偏斜
@@ -159,24 +252,78 @@ pub fn compute_quotes(
         }
     }
 
-    // 可选慢基差偏移（xyz 滞后于墙钟，仅作慢公允价微调）
+    // 统一 (ref - bulk)/bulk：residual > 0 时公允偏高，正向平移报价。
+    // 默认 ref_basis_skew_weight = 0，只走下面的单侧残差退避。
     let basis_offset_bps = if ref_basis.healthy && q_cfg.ref_basis_skew_weight > 0.0 {
-        -ref_basis.residual_bps * q_cfg.ref_basis_skew_weight
+        ref_basis.residual_bps * q_cfg.ref_basis_skew_weight
     } else {
         0.0
+    };
+
+    // 744430：只退加仓侧，从 asym_retreat_start_ratio 线性映射到 soft_cap_ratio。
+    let abs_q = inv_ratio.abs();
+    let asym_retreat_bps = if !force_flatten
+        && abs_q >= i_cfg.asym_retreat_start_ratio
+        && i_cfg.asym_retreat_max_bps > 0.0
+    {
+        let span = (i_cfg.soft_cap_ratio - i_cfg.asym_retreat_start_ratio).max(1e-6);
+        let prog = ((abs_q - i_cfg.asym_retreat_start_ratio) / span).clamp(0.0, 1.0);
+        i_cfg.asym_retreat_min_bps.max(0.0)
+            + prog * (i_cfg.asym_retreat_max_bps - i_cfg.asym_retreat_min_bps).max(0.0)
+    } else {
+        0.0
+    };
+    let asym_bid_retreat = if inv_ratio > 0.0 { asym_retreat_bps } else { 0.0 };
+    let asym_ask_retreat = if inv_ratio < 0.0 { asym_retreat_bps } else { 0.0 };
+    let open_hour_edge = if open_hour_active {
+        q_cfg.open_hour_extra_edge_bps.max(0.0)
+    } else {
+        0.0
+    };
+    let (basis_bid_retreat, basis_ask_retreat) = if force_flatten {
+        (0.0, 0.0)
+    } else {
+        residual_retreat_edges(
+            ref_basis,
+            defense.basis_deadband_bps,
+            defense.basis_retreat_trigger_bps,
+            defense.basis_retreat_bps,
+        )
+    };
+    let lighter_bid = if force_flatten {
+        0.0
+    } else {
+        defense.lighter_extra_bid_edge_bps.max(0.0)
+    };
+    let lighter_ask = if force_flatten {
+        0.0
+    } else {
+        defense.lighter_extra_ask_edge_bps.max(0.0)
     };
 
     // skew_bps > 0 表示净多头，需要下移买价与卖价以加速出清多头
     let total_shift_bps = -skew_bps + basis_offset_bps;
     let bid_edge_bps = if force_flatten && bid_reduce_only {
         0.0
+    } else if force_flatten {
+        q_cfg.base_edge_offset_bps
     } else {
         q_cfg.base_edge_offset_bps
+            + open_hour_edge
+            + asym_bid_retreat
+            + basis_bid_retreat
+            + lighter_bid
     };
     let ask_edge_bps = if force_flatten && ask_reduce_only {
         0.0
+    } else if force_flatten {
+        q_cfg.base_edge_offset_bps
     } else {
         q_cfg.base_edge_offset_bps
+            + open_hour_edge
+            + asym_ask_retreat
+            + basis_ask_retreat
+            + lighter_ask
     };
 
     let raw_bid_l1 = tob.bid_px * (1.0 + (total_shift_bps - bid_edge_bps) / 10_000.0);
@@ -344,6 +491,8 @@ pub fn compute_quotes(
         "spread_gate_reduce_only"
     } else if inv_ratio.abs() >= i_cfg.soft_cap_ratio {
         "soft_inventory_cap"
+    } else if defense.pause_bid || defense.pause_ask {
+        "lighter_momentum_one_sided"
     } else {
         "normal_two_sided"
     };
@@ -419,6 +568,9 @@ mod tests {
                 allow_alo_slide: false,
                 allow_improve_bbo_in_normal: false,
                 ref_basis_skew_weight: 0.0,
+                open_hour_defense_enabled: true,
+                open_hour_min_spread_bps: 0.80,
+                open_hour_extra_edge_bps: 0.20,
             },
             InventoryConfig {
                 hard_cap_usd: 250.0,
@@ -426,6 +578,9 @@ mod tests {
                 soft_cap_ratio: 0.70,
                 base_skew_bps_at_full: 0.80,
                 flatten_extra_skew_bps: 0.30,
+                asym_retreat_start_ratio: 0.20,
+                asym_retreat_min_bps: 0.20,
+                asym_retreat_max_bps: 0.60,
                 long_aging_start_secs: 900,
                 long_aging_skew_bps_per_min: 0.04,
                 long_aging_max_extra_skew_bps: 1.20,
@@ -730,5 +885,198 @@ mod tests {
             0,
         );
         assert!(matches!(d2.bid_action, SideAction::Keep));
+    }
+
+    fn l1_px(action: &SideAction) -> f64 {
+        match action {
+            SideAction::Replace(qs) => qs[0].price,
+            other => panic!("expected Replace, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn open_hour_defense_raises_min_spread_and_widens_both_sides() {
+        let (q_cfg, i_cfg, rules) = test_cfgs();
+        let tob = TopOfBook {
+            bid_px: 7350.0,
+            bid_sz: 1.0,
+            ask_px: 7350.40,
+            ask_sz: 1.0,
+            mid_px: 7350.20,
+            spread_bps: 0.544,
+        };
+        let defense = QuoteDefense {
+            is_open_hour: true,
+            ..QuoteDefense::default()
+        };
+        let (gated, _) = compute_quotes_with_defense(
+            &tob,
+            &RefBasisState::default(),
+            &InventoryState::default(),
+            &rules,
+            &HysteresisState::default(),
+            &q_cfg,
+            &i_cfg,
+            QuoteMode::Normal,
+            &defense,
+            0,
+        );
+        assert_eq!(gated.reason, "spread_gate_reduce_only");
+        assert!(matches!(gated.bid_action, SideAction::CancelSide));
+        assert!(matches!(gated.ask_action, SideAction::CancelSide));
+
+        let wide = TopOfBook {
+            bid_px: 7350.0,
+            bid_sz: 1.0,
+            ask_px: 7351.0,
+            ask_sz: 1.0,
+            mid_px: 7350.5,
+            spread_bps: 1.36,
+        };
+        let (plain, _) = compute_quotes(
+            &wide,
+            &RefBasisState::default(),
+            &InventoryState::default(),
+            &rules,
+            &HysteresisState::default(),
+            &q_cfg,
+            &i_cfg,
+            QuoteMode::Normal,
+            0,
+        );
+        let (defended, _) = compute_quotes_with_defense(
+            &wide,
+            &RefBasisState::default(),
+            &InventoryState::default(),
+            &rules,
+            &HysteresisState::default(),
+            &q_cfg,
+            &i_cfg,
+            QuoteMode::Normal,
+            &defense,
+            0,
+        );
+        assert!(l1_px(&defended.bid_action) < l1_px(&plain.bid_action));
+        assert!(l1_px(&defended.ask_action) > l1_px(&plain.ask_action));
+        assert!(l1_px(&defended.bid_action) <= wide.bid_px + 1e-9);
+        assert!(l1_px(&defended.ask_action) >= wide.ask_px - 1e-9);
+    }
+
+    #[test]
+    fn asym_retreat_widens_only_the_increasing_side() {
+        let (q_cfg, mut i_cfg, rules) = test_cfgs();
+        let tob = TopOfBook {
+            bid_px: 7350.0,
+            bid_sz: 1.0,
+            ask_px: 7350.50,
+            ask_sz: 1.0,
+            mid_px: 7350.25,
+            spread_bps: 0.68,
+        };
+        let inv = InventoryState {
+            net_size: 125.0 / tob.mid_px,
+            avg_entry_px: tob.mid_px,
+            ..Default::default()
+        };
+        i_cfg.asym_retreat_max_bps = 0.0;
+        let (no_asym, _) = compute_quotes(
+            &tob,
+            &RefBasisState::default(),
+            &inv,
+            &rules,
+            &HysteresisState::default(),
+            &q_cfg,
+            &i_cfg,
+            QuoteMode::Normal,
+            0,
+        );
+        i_cfg.asym_retreat_max_bps = 0.60;
+        let (with_asym, _) = compute_quotes(
+            &tob,
+            &RefBasisState::default(),
+            &inv,
+            &rules,
+            &HysteresisState::default(),
+            &q_cfg,
+            &i_cfg,
+            QuoteMode::Normal,
+            0,
+        );
+        assert!(l1_px(&with_asym.bid_action) < l1_px(&no_asym.bid_action));
+        assert!((l1_px(&with_asym.ask_action) - l1_px(&no_asym.ask_action)).abs() < 1e-9);
+        assert!(l1_px(&with_asym.bid_action) <= tob.bid_px + 1e-9);
+        assert!(l1_px(&with_asym.ask_action) >= tob.ask_px - 1e-9);
+    }
+
+    #[test]
+    fn basis_shift_and_residual_retreat_never_step_inside_external_bbo() {
+        let (mut q_cfg, i_cfg, rules) = test_cfgs();
+        q_cfg.ref_basis_skew_weight = 1.0;
+        let tob = TopOfBook {
+            bid_px: 7350.0,
+            bid_sz: 1.0,
+            ask_px: 7352.0,
+            ask_sz: 1.0,
+            mid_px: 7351.0,
+            spread_bps: 2.72,
+        };
+        let rich = RefBasisState {
+            ref_mid: Some(7358.0),
+            raw_basis_bps: 10.0,
+            ema_basis_bps: 8.0,
+            residual_bps: 2.0,
+            healthy: true,
+        };
+        let defense = QuoteDefense::default();
+        let (dec, _) = compute_quotes_with_defense(
+            &tob,
+            &rich,
+            &InventoryState::default(),
+            &rules,
+            &HysteresisState::default(),
+            &q_cfg,
+            &i_cfg,
+            QuoteMode::Normal,
+            &defense,
+            0,
+        );
+        let bid = l1_px(&dec.bid_action);
+        let ask = l1_px(&dec.ask_action);
+        assert!(bid <= tob.bid_px + 1e-9, "bid stepped inside BBO: {bid}");
+        assert!(ask >= tob.ask_px - 1e-9, "ask stepped inside BBO: {ask}");
+        assert!(ask > tob.ask_px, "positive residual should retreat the ask");
+    }
+
+    #[test]
+    fn pause_bid_cancels_only_that_side() {
+        let (q_cfg, i_cfg, rules) = test_cfgs();
+        let tob = TopOfBook {
+            bid_px: 7350.0,
+            bid_sz: 1.0,
+            ask_px: 7350.80,
+            ask_sz: 1.0,
+            mid_px: 7350.40,
+            spread_bps: 1.09,
+        };
+        let defense = QuoteDefense {
+            pause_bid: true,
+            ..QuoteDefense::default()
+        };
+        let (dec, _) = compute_quotes_with_defense(
+            &tob,
+            &RefBasisState::default(),
+            &InventoryState::default(),
+            &rules,
+            &HysteresisState::default(),
+            &q_cfg,
+            &i_cfg,
+            QuoteMode::Normal,
+            &defense,
+            0,
+        );
+        assert_eq!(dec.reason, "lighter_momentum_one_sided");
+        assert!(matches!(dec.bid_action, SideAction::CancelSide));
+        assert!(matches!(dec.ask_action, SideAction::Replace(_)));
+        assert!(l1_px(&dec.ask_action) >= tob.ask_px - 1e-9);
     }
 }

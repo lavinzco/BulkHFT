@@ -1,10 +1,11 @@
 use crate::marketdata::hl_ref::HlBboSample;
 use crate::marketdata::orderbook::{from_px_key, to_px_key};
+use crate::strategy::quote_engine::{residual_retreat_edges, RefBasisState};
 use anyhow::{Context, Result};
 use futures_util::{SinkExt, StreamExt};
 use reqwest::Client;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
@@ -192,15 +193,33 @@ pub fn spawn_lighter_ref_task(
                     );
 
                     let mut ping = tokio::time::interval(Duration::from_secs(30));
+                    let idle = tokio::time::sleep(Duration::from_secs(45));
+                    tokio::pin!(idle);
                     loop {
                         tokio::select! {
                             _ = ping.tick() => {
                                 let hb = json!({"type": "ping"});
                                 if write.send(Message::Text(hb.to_string())).await.is_err() {
+                                    tracing::warn!(
+                                        symbol = %symbol,
+                                        market_id,
+                                        "Lighter ref WS disconnected; reconnecting"
+                                    );
                                     break;
                                 }
                             }
+                            _ = &mut idle => {
+                                tracing::warn!(
+                                    symbol = %symbol,
+                                    market_id,
+                                    "Lighter ref WS idle timeout; reconnecting"
+                                );
+                                break;
+                            }
                             msg = read.next() => {
+                                idle.as_mut().reset(
+                                    tokio::time::Instant::now() + Duration::from_secs(45),
+                                );
                                 match msg {
                                     Some(Ok(Message::Text(txt))) => {
                                         let Ok(v) = serde_json::from_str::<Value>(&txt) else {
@@ -253,10 +272,39 @@ pub fn spawn_lighter_ref_task(
                                     }
                                     Some(Ok(Message::Ping(p))) => {
                                         if write.send(Message::Pong(p)).await.is_err() {
+                                            tracing::warn!(
+                                                symbol = %symbol,
+                                                market_id,
+                                                "Lighter ref WS disconnected; reconnecting"
+                                            );
                                             break;
                                         }
                                     }
-                                    Some(Err(_)) | None | Some(Ok(Message::Close(_))) => break,
+                                    Some(Err(e)) => {
+                                        tracing::warn!(
+                                            error = %e,
+                                            symbol = %symbol,
+                                            market_id,
+                                            "Lighter ref WS disconnected; reconnecting"
+                                        );
+                                        break;
+                                    }
+                                    None => {
+                                        tracing::warn!(
+                                            symbol = %symbol,
+                                            market_id,
+                                            "Lighter ref WS EOF; reconnecting"
+                                        );
+                                        break;
+                                    }
+                                    Some(Ok(Message::Close(_))) => {
+                                        tracing::warn!(
+                                            symbol = %symbol,
+                                            market_id,
+                                            "Lighter ref WS closed; reconnecting"
+                                        );
+                                        break;
+                                    }
                                     _ => {}
                                 }
                             }
@@ -264,7 +312,11 @@ pub fn spawn_lighter_ref_task(
                     }
                 }
                 Err(e) => {
-                    tracing::warn!(error = %e, "Lighter slow ref WS connect failed, retrying");
+                    tracing::warn!(
+                        error = %e,
+                        symbol = %symbol,
+                        "Lighter ref WS connect failed; reconnecting"
+                    );
                 }
             }
             tokio::time::sleep(Duration::from_secs(2)).await;
@@ -272,6 +324,279 @@ pub fn spawn_lighter_ref_task(
     });
 
     rx
+}
+
+/// 120s EMA 基差守卫。raw = (ref_mid - bulk_mid) / bulk_mid * 10_000。
+/// 预热未满或参考源超过 10s 未更新时 healthy=false，防御清零，不锁死报价。
+pub struct RefBasisGuardTracker {
+    ema_secs: f64,
+    warmup: Duration,
+    deadband_bps: f64,
+    retreat_trigger_bps: f64,
+    retreat_bps: f64,
+    first_sample_at: Option<Instant>,
+    last_update_at: Option<Instant>,
+    ema_basis_bps: Option<f64>,
+}
+
+impl RefBasisGuardTracker {
+    pub fn new(
+        ema_secs: f64,
+        warmup: Duration,
+        deadband_bps: f64,
+        retreat_trigger_bps: f64,
+        retreat_bps: f64,
+    ) -> Self {
+        Self {
+            ema_secs: ema_secs.max(1.0),
+            warmup,
+            deadband_bps,
+            retreat_trigger_bps,
+            retreat_bps,
+            first_sample_at: None,
+            last_update_at: None,
+            ema_basis_bps: None,
+        }
+    }
+
+    pub fn update(
+        &mut self,
+        bulk_mid: f64,
+        ref_sample: Option<HlBboSample>,
+        now: Instant,
+    ) -> RefBasisState {
+        let Some(sample) = ref_sample else {
+            return RefBasisState::default();
+        };
+        if !bulk_mid.is_finite()
+            || bulk_mid <= 0.0
+            || !sample.mid_px.is_finite()
+            || sample.mid_px <= 0.0
+        {
+            return RefBasisState::default();
+        }
+        // 断流超过 10s：不把冻结价格继续喂进 EMA，直接清掉防御。
+        let fresh = now.saturating_duration_since(sample.recv_at) <= Duration::from_secs(10);
+        if !fresh {
+            return RefBasisState::default();
+        }
+        let raw_basis_bps = ((sample.mid_px - bulk_mid) / bulk_mid) * 10_000.0;
+        let first = *self.first_sample_at.get_or_insert(now);
+        let ema = match (self.ema_basis_bps, self.last_update_at) {
+            (Some(prev), Some(prev_at)) => {
+                let dt = now.saturating_duration_since(prev_at).as_secs_f64();
+                let alpha = 1.0 - (-dt / self.ema_secs).exp();
+                prev + alpha * (raw_basis_bps - prev)
+            }
+            _ => raw_basis_bps,
+        };
+        self.ema_basis_bps = Some(ema);
+        self.last_update_at = Some(now);
+        let warmed_up = now.saturating_duration_since(first) >= self.warmup;
+        RefBasisState {
+            ref_mid: Some(sample.mid_px),
+            raw_basis_bps,
+            ema_basis_bps: ema,
+            residual_bps: raw_basis_bps - ema,
+            healthy: warmed_up,
+        }
+    }
+
+    /// 返回 (extra_bid_edge_bps, extra_ask_edge_bps)。
+    /// residual > 0：公允偏高，退卖侧；residual < 0：退买侧。
+    pub fn residual_retreat_edges(&self, state: &RefBasisState) -> (f64, f64) {
+        residual_retreat_edges(
+            state,
+            self.deadband_bps,
+            self.retreat_trigger_bps,
+            self.retreat_bps,
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PxSample {
+    mid: f64,
+    at: Instant,
+}
+
+/// Lighter 双窗口动量门控。慢窗保留 1 帧早于 `now - slow_window` 的前向填充锚点。
+/// 价格上冲撤/退卖侧，下冲撤/退买侧。参考样本超过 10s 未更新时状态清零。
+pub struct LighterMomentumGuard {
+    fast_window: Duration,
+    fast_cancel_bps: f64,
+    slow_window: Duration,
+    slow_retreat_bps: f64,
+    slow_retreat_edge_bps: f64,
+    slow_cancel_bps: f64,
+    cooldown: Duration,
+    samples: VecDeque<PxSample>,
+    last_bid_cancel: Option<Instant>,
+    last_ask_cancel: Option<Instant>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct LighterMomentumState {
+    pub cancel_bid: bool,
+    pub cancel_ask: bool,
+    pub pause_bid: bool,
+    pub pause_ask: bool,
+    pub extra_bid_edge_bps: f64,
+    pub extra_ask_edge_bps: f64,
+    pub bid_cancel_reason: &'static str,
+    pub ask_cancel_reason: &'static str,
+}
+
+impl Default for LighterMomentumState {
+    fn default() -> Self {
+        Self {
+            cancel_bid: false,
+            cancel_ask: false,
+            pause_bid: false,
+            pause_ask: false,
+            extra_bid_edge_bps: 0.0,
+            extra_ask_edge_bps: 0.0,
+            bid_cancel_reason: "lighter_fast_window",
+            ask_cancel_reason: "lighter_fast_window",
+        }
+    }
+}
+
+impl LighterMomentumGuard {
+    pub fn new(
+        fast_window: Duration,
+        fast_cancel_bps: f64,
+        slow_window: Duration,
+        slow_retreat_bps: f64,
+        slow_retreat_edge_bps: f64,
+        slow_cancel_bps: f64,
+        cooldown: Duration,
+    ) -> Self {
+        Self {
+            fast_window,
+            fast_cancel_bps,
+            slow_window,
+            slow_retreat_bps,
+            slow_retreat_edge_bps: slow_retreat_edge_bps.max(0.0),
+            slow_cancel_bps,
+            cooldown,
+            samples: VecDeque::new(),
+            last_bid_cancel: None,
+            last_ask_cancel: None,
+        }
+    }
+
+    pub fn mark_cancel(&mut self, is_buy: bool, now: Instant) {
+        if is_buy {
+            self.last_bid_cancel = Some(now);
+        } else {
+            self.last_ask_cancel = Some(now);
+        }
+    }
+
+    /// 喂入最新参考样本（或 None / 超过 10s 的陈旧样本）并返回当前单侧动作。
+    pub fn observe(&mut self, sample: Option<HlBboSample>, now: Instant) -> LighterMomentumState {
+        let Some(sample) = sample else {
+            self.samples.clear();
+            return LighterMomentumState::default();
+        };
+        if !sample.mid_px.is_finite() || sample.mid_px <= 0.0 {
+            return LighterMomentumState::default();
+        }
+        if now.saturating_duration_since(sample.recv_at) > Duration::from_secs(10) {
+            self.samples.clear();
+            return LighterMomentumState::default();
+        }
+        self.push(sample.mid_px, sample.recv_at);
+        self.trim(now);
+        self.evaluate(now)
+    }
+
+    fn push(&mut self, mid: f64, at: Instant) {
+        if let Some(last) = self.samples.back_mut() {
+            if last.at == at {
+                last.mid = mid;
+                return;
+            }
+        }
+        self.samples.push_back(PxSample { mid, at });
+    }
+
+    /// 丢掉多余的过期帧，只留 1 个 `at <= now - slow_window` 的锚点。
+    fn trim(&mut self, now: Instant) {
+        let cutoff = now.checked_sub(self.slow_window).unwrap_or(now);
+        while self.samples.len() >= 2 {
+            let second_at = self.samples[1].at;
+            if second_at <= cutoff {
+                self.samples.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn window_move_bps(&self, now: Instant, window: Duration) -> f64 {
+        let Some(latest) = self.samples.back() else {
+            return 0.0;
+        };
+        if self.samples.len() < 2 || latest.mid <= 0.0 {
+            return 0.0;
+        }
+        let cutoff = now.checked_sub(window).unwrap_or(now);
+        let Some(anchor) = self.samples.iter().rev().find(|s| s.at <= cutoff) else {
+            return 0.0;
+        };
+        if anchor.at == latest.at || anchor.mid <= 0.0 {
+            return 0.0;
+        }
+        ((latest.mid - anchor.mid) / anchor.mid) * 10_000.0
+    }
+
+    fn cooled(last: Option<Instant>, now: Instant, cooldown: Duration) -> bool {
+        match last {
+            None => true,
+            Some(t) => now.saturating_duration_since(t) >= cooldown,
+        }
+    }
+
+    fn evaluate(&self, now: Instant) -> LighterMomentumState {
+        let fast = self.window_move_bps(now, self.fast_window);
+        let slow = self.window_move_bps(now, self.slow_window);
+        let fast_up = fast >= self.fast_cancel_bps;
+        let fast_dn = fast <= -self.fast_cancel_bps;
+        let slow_up_cancel = slow >= self.slow_cancel_bps;
+        let slow_dn_cancel = slow <= -self.slow_cancel_bps;
+        let want_cancel_ask = fast_up || slow_up_cancel;
+        let want_cancel_bid = fast_dn || slow_dn_cancel;
+        let extra_ask = if slow >= self.slow_retreat_bps && !want_cancel_ask {
+            self.slow_retreat_edge_bps
+        } else {
+            0.0
+        };
+        let extra_bid = if slow <= -self.slow_retreat_bps && !want_cancel_bid {
+            self.slow_retreat_edge_bps
+        } else {
+            0.0
+        };
+        LighterMomentumState {
+            cancel_ask: want_cancel_ask && Self::cooled(self.last_ask_cancel, now, self.cooldown),
+            cancel_bid: want_cancel_bid && Self::cooled(self.last_bid_cancel, now, self.cooldown),
+            pause_ask: want_cancel_ask,
+            pause_bid: want_cancel_bid,
+            extra_bid_edge_bps: extra_bid,
+            extra_ask_edge_bps: extra_ask,
+            bid_cancel_reason: if fast_dn {
+                "lighter_fast_window"
+            } else {
+                "lighter_slow_window"
+            },
+            ask_cancel_reason: if fast_up {
+                "lighter_fast_window"
+            } else {
+                "lighter_slow_window"
+            },
+        }
+    }
 }
 
 #[cfg(test)]
@@ -317,5 +642,171 @@ mod tests {
             "bids": [],
             "asks": []
         })));
+    }
+
+    fn tracker() -> RefBasisGuardTracker {
+        RefBasisGuardTracker::new(
+            120.0,
+            Duration::from_secs(60),
+            0.6,
+            1.5,
+            0.8,
+        )
+    }
+
+    fn sample(mid: f64, at: Instant) -> HlBboSample {
+        HlBboSample { mid_px: mid, recv_at: at }
+    }
+
+    #[test]
+    fn basis_guard_stays_unhealthy_until_warmup_and_clears_when_stale() {
+        let t0 = Instant::now();
+        let mut g = tracker();
+        let cold = g.update(7350.0, Some(sample(7351.0, t0)), t0);
+        assert!(!cold.healthy);
+        assert!(cold.raw_basis_bps > 0.0);
+
+        let t_warm = t0 + Duration::from_secs(60);
+        let warm = g.update(7350.0, Some(sample(7351.0, t_warm)), t_warm);
+        assert!(warm.healthy);
+
+        let stale_at = t_warm + Duration::from_secs(11);
+        let cleared = g.update(7350.0, Some(sample(7351.0, t_warm)), stale_at);
+        assert!(!cleared.healthy);
+        assert_eq!(cleared.residual_bps, 0.0);
+        let (bid_e, ask_e) = g.residual_retreat_edges(&cleared);
+        assert_eq!((bid_e, ask_e), (0.0, 0.0));
+    }
+
+    #[test]
+    fn positive_residual_retreats_ask_only_above_trigger() {
+        let t0 = Instant::now();
+        let mut g = tracker();
+        let _ = g.update(7350.0, Some(sample(7350.0, t0)), t0);
+        let t_warm = t0 + Duration::from_secs(60);
+        let warmed = g.update(7350.0, Some(sample(7350.0, t_warm)), t_warm);
+        assert!(warmed.healthy);
+        assert!(warmed.residual_bps.abs() < 1e-9);
+        // 预热完成后的瞬时跳动：EMA 几乎不动，残差约等于 raw
+        let t1 = t_warm + Duration::from_millis(100);
+        let jumped = g.update(
+            7350.0,
+            Some(sample(7350.0 * (1.0 + 2.0 / 10_000.0), t1)),
+            t1,
+        );
+        assert!(jumped.healthy);
+        assert!(jumped.residual_bps > 1.5);
+        let (bid_e, ask_e) = g.residual_retreat_edges(&jumped);
+        assert_eq!(bid_e, 0.0);
+        assert!((ask_e - 0.8).abs() < 1e-9);
+
+        let tiny = RefBasisState {
+            healthy: true,
+            residual_bps: 0.4,
+            ..Default::default()
+        };
+        assert_eq!(g.residual_retreat_edges(&tiny), (0.0, 0.0));
+
+        let down = RefBasisState {
+            healthy: true,
+            residual_bps: -2.0,
+            ..Default::default()
+        };
+        assert_eq!(g.residual_retreat_edges(&down), (0.8, 0.0));
+    }
+
+    fn momentum() -> LighterMomentumGuard {
+        LighterMomentumGuard::new(
+            Duration::from_millis(200),
+            2.0,
+            Duration::from_millis(1000),
+            2.0,
+            1.0,
+            3.0,
+            Duration::from_millis(1000),
+        )
+    }
+
+    #[test]
+    fn fast_up_move_cancels_ask_only_and_keeps_slow_anchor() {
+        let t0 = Instant::now();
+        let mut g = momentum();
+        let px0 = 7350.0;
+        assert!(!g.observe(Some(sample(px0, t0)), t0).cancel_ask);
+
+        // 慢窗内铺点，确认只保留 1 个早于 now-slow 的锚点
+        for i in 1..=12 {
+            let at = t0 + Duration::from_millis(i * 100);
+            let _ = g.observe(Some(sample(px0, at)), at);
+        }
+        let now = t0 + Duration::from_millis(1200);
+        let up = px0 * (1.0 + 2.5 / 10_000.0);
+        let state = g.observe(Some(sample(up, now)), now);
+        assert!(state.cancel_ask);
+        assert!(!state.cancel_bid);
+        assert!(state.pause_ask);
+        assert!(!state.pause_bid);
+        assert_eq!(state.ask_cancel_reason, "lighter_fast_window");
+
+        let cutoff = now - Duration::from_millis(1000);
+        let older: Vec<_> = g.samples.iter().filter(|s| s.at <= cutoff).collect();
+        assert_eq!(older.len(), 1);
+
+        g.mark_cancel(false, now);
+        let again = g.observe(Some(sample(up, now)), now + Duration::from_millis(100));
+        assert!(!again.cancel_ask);
+        assert!(again.pause_ask);
+    }
+
+    #[test]
+    fn slow_window_retreats_before_cancel_and_stale_sample_clears() {
+        let t0 = Instant::now();
+        let mut g = momentum();
+        let px0 = 7350.0;
+        let up_small = px0 * (1.0 + 2.4 / 10_000.0);
+        let _ = g.observe(Some(sample(px0, t0)), t0);
+        // 绝大部分跳动发生在快窗之外，最近 200ms 价格持平：只慢窗退边
+        let t_drift = t0 + Duration::from_millis(800);
+        let _ = g.observe(Some(sample(up_small, t_drift)), t_drift);
+        let t_hold = t0 + Duration::from_millis(1000);
+        let held = g.observe(Some(sample(up_small, t_hold)), t_hold);
+        assert!(!held.cancel_ask, "2.4 bps slow move must not cancel");
+        assert!(!held.pause_ask);
+        assert!((held.extra_ask_edge_bps - 1.0).abs() < 1e-9);
+        assert_eq!(held.extra_bid_edge_bps, 0.0);
+
+        let mut g2 = momentum();
+        let up_big = px0 * (1.0 + 3.2 / 10_000.0);
+        let t2 = Instant::now();
+        let _ = g2.observe(Some(sample(px0, t2)), t2);
+        let t_drift2 = t2 + Duration::from_millis(800);
+        let _ = g2.observe(Some(sample(up_big, t_drift2)), t_drift2);
+        let t_big = t2 + Duration::from_millis(1000);
+        let slow_cancel = g2.observe(Some(sample(up_big, t_big)), t_big);
+        assert!(slow_cancel.cancel_ask);
+        assert!(!slow_cancel.cancel_bid);
+        assert_eq!(slow_cancel.ask_cancel_reason, "lighter_slow_window");
+
+        let t_stale = t_big + Duration::from_secs(11);
+        let cleared = g2.observe(Some(sample(up_big, t_big)), t_stale);
+        assert!(!cleared.cancel_ask);
+        assert!(!cleared.pause_ask);
+        assert_eq!(cleared.extra_ask_edge_bps, 0.0);
+        assert!(g2.samples.is_empty());
+    }
+
+    #[test]
+    fn fast_down_move_cancels_bid_only() {
+        let t0 = Instant::now();
+        let mut g = momentum();
+        let px0 = 7350.0;
+        let _ = g.observe(Some(sample(px0, t0)), t0);
+        let t1 = t0 + Duration::from_millis(200);
+        let down = px0 * (1.0 - 2.2 / 10_000.0);
+        let state = g.observe(Some(sample(down, t1)), t1);
+        assert!(state.cancel_bid);
+        assert!(!state.cancel_ask);
+        assert!(state.pause_bid);
+        assert_eq!(state.bid_cancel_reason, "lighter_fast_window");
     }
 }
