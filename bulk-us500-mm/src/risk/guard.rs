@@ -262,7 +262,7 @@ impl RiskGuard {
             return RiskVerdict::CancelAllCooldown("short_term_volatility_jump");
         }
 
-        // 7. 外部慢参考基差异常偏离（60s EMA 残差 > 5 bps）
+        // 7. 外部慢参考基差异常偏离（EMA 残差绝对值超过阈值；参考源不健康时不熔断、不锁报价）
         if ref_basis.healthy && ref_basis.residual_bps.abs() > self.risk_cfg.ref_basis_dev_halt_bps
         {
             return RiskVerdict::CancelAllCooldown("ref_basis_anomaly_deviation");
@@ -322,6 +322,17 @@ mod tests {
             vol_jump_cooldown_secs: 15,
             ref_basis_ema_secs: 60.0,
             ref_basis_dev_halt_bps: 5.0,
+            ref_basis_warmup_secs: 60,
+            ref_basis_deadband_bps: 0.6,
+            ref_basis_retreat_trigger_bps: 1.5,
+            ref_basis_retreat_bps: 0.8,
+            lighter_fast_window_ms: 200,
+            lighter_fast_cancel_bps: 2.0,
+            lighter_slow_window_ms: 1000,
+            lighter_slow_retreat_bps: 2.0,
+            lighter_slow_retreat_edge_bps: 1.0,
+            lighter_slow_cancel_bps: 3.0,
+            lighter_one_sided_cooldown_ms: 1000,
             flatten_timeout_secs: 120,
             flatten_log_interval_secs: 30,
             max_plausible_notional_to_equity_ratio: 5.0,
@@ -337,6 +348,9 @@ mod tests {
             soft_cap_ratio: 0.70,
             base_skew_bps_at_full: 0.80,
             flatten_extra_skew_bps: 0.30,
+            asym_retreat_start_ratio: 0.20,
+            asym_retreat_min_bps: 0.20,
+            asym_retreat_max_bps: 0.60,
             long_aging_start_secs: 900,
             long_aging_skew_bps_per_min: 0.04,
             long_aging_max_extra_skew_bps: 1.20,

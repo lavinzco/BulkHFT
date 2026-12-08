@@ -8,16 +8,19 @@ mod strategy;
 mod telemetry;
 
 use anyhow::Result;
+use chrono::Utc;
 use clap::Parser;
-use config::{AppConfig, Credentials, RefFeedSource};
+use config::{is_us_market_open_hour_utc, AppConfig, Credentials, RefFeedSource};
 use execution::{
     bulk_exec::{redact_pubkey_in_text, summarize_response_redacted, BulkExecutor, LiveOrder},
     signer::BulkSigner,
 };
 use futures_util::{SinkExt, StreamExt};
 use marketdata::{
-    hl_ref::{spawn_hl_ref_task, BasisTracker},
-    lighter_ref::spawn_lighter_ref_task,
+    hl_ref::{spawn_hl_ref_task, HlBboSample},
+    lighter_ref::{
+        spawn_lighter_ref_task, LighterMomentumGuard, LighterMomentumState, RefBasisGuardTracker,
+    },
     orderbook::{LocalOrderBook, TopOfBook},
 };
 use protocol::types::{
@@ -30,7 +33,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use strategy::quote_engine::{
-    compute_quotes, HysteresisState, InventoryState, QuoteMode, RefBasisState, SideAction,
+    compute_quotes_with_defense, HysteresisState, InventoryState, QuoteDefense, QuoteMode,
+    RefBasisState, SideAction,
 };
 use telemetry::ledger::DualLedger;
 use tokio::signal;
@@ -115,6 +119,27 @@ fn log_flatten_record(rec: &FlattenLogRecord, phase: &'static str) {
         snapshot_margin_notional_usd = ?rec.snapshot_margin_notional_usd,
         "inventory hard-cap reduce-only flatten active"
     );
+}
+
+/// Lighter 参考价变化。非 Lighter 源或通道关闭时永久挂起，不占用 select。
+async fn wait_lighter_ref_change(
+    rx: &mut Option<tokio::sync::watch::Receiver<Option<HlBboSample>>>,
+    enabled: bool,
+) -> Option<HlBboSample> {
+    if !enabled {
+        std::future::pending().await
+    } else {
+        match rx {
+            Some(r) => {
+                if r.changed().await.is_ok() {
+                    *r.borrow_and_update()
+                } else {
+                    std::future::pending().await
+                }
+            }
+            None => std::future::pending().await,
+        }
+    }
 }
 
 /// 退出 flatten、恢复双边报价前的权威 REST 对账闸门结果
@@ -270,7 +295,7 @@ async fn main() -> Result<()> {
         "live sandbox engine starting"
     );
 
-    let ref_rx = match ref_feed {
+    let mut ref_rx = match ref_feed {
         RefFeedSource::Lighter => Some(spawn_lighter_ref_task(
             cfg.exchange.lighter_rest_details_url.clone(),
             cfg.exchange.lighter_ws_url.clone(),
@@ -284,7 +309,24 @@ async fn main() -> Result<()> {
     };
 
     let mut book = LocalOrderBook::new();
-    let mut basis_tracker = BasisTracker::new(cfg.risk.ref_basis_ema_secs);
+    let mut basis_tracker = RefBasisGuardTracker::new(
+        cfg.risk.ref_basis_ema_secs,
+        Duration::from_secs(cfg.risk.ref_basis_warmup_secs),
+        cfg.risk.ref_basis_deadband_bps,
+        cfg.risk.ref_basis_retreat_trigger_bps,
+        cfg.risk.ref_basis_retreat_bps,
+    );
+    let mut momentum = LighterMomentumGuard::new(
+        Duration::from_millis(cfg.risk.lighter_fast_window_ms),
+        cfg.risk.lighter_fast_cancel_bps,
+        Duration::from_millis(cfg.risk.lighter_slow_window_ms),
+        cfg.risk.lighter_slow_retreat_bps,
+        cfg.risk.lighter_slow_retreat_edge_bps,
+        cfg.risk.lighter_slow_cancel_bps,
+        Duration::from_millis(cfg.risk.lighter_one_sided_cooldown_ms),
+    );
+    let mut momentum_state = LighterMomentumState::default();
+    let lighter_toxicity_cancel = ref_feed == RefFeedSource::Lighter;
     let mut guard = RiskGuard::new(cfg.risk.clone(), cfg.inventory.clone());
     let mut ledger = DualLedger::new(
         &cfg.telemetry.ledger_dir,
@@ -418,6 +460,11 @@ async fn main() -> Result<()> {
                         ledger.poll_markouts(now, tob.mid_px);
                         if let Some(rx) = &ref_rx {
                             ref_basis = basis_tracker.update(tob.mid_px, *rx.borrow(), now);
+                        }
+                    }
+                    if lighter_toxicity_cancel {
+                        if let Some(rx) = &ref_rx {
+                            momentum_state = momentum.observe(*rx.borrow(), now);
                         }
                     }
 
@@ -698,7 +745,17 @@ async fn main() -> Result<()> {
                         }
                         continue;
                     };
-                    let (decision, next_hyst) = compute_quotes(
+                    let defense = QuoteDefense {
+                        is_open_hour: is_us_market_open_hour_utc(Utc::now()),
+                        pause_bid: momentum_state.pause_bid,
+                        pause_ask: momentum_state.pause_ask,
+                        lighter_extra_bid_edge_bps: momentum_state.extra_bid_edge_bps,
+                        lighter_extra_ask_edge_bps: momentum_state.extra_ask_edge_bps,
+                        basis_deadband_bps: cfg.risk.ref_basis_deadband_bps,
+                        basis_retreat_trigger_bps: cfg.risk.ref_basis_retreat_trigger_bps,
+                        basis_retreat_bps: cfg.risk.ref_basis_retreat_bps,
+                    };
+                    let (decision, next_hyst) = compute_quotes_with_defense(
                         &tob,
                         &ref_basis,
                         &inv,
@@ -707,6 +764,7 @@ async fn main() -> Result<()> {
                         &cfg.quote,
                         &cfg.inventory,
                         quote_mode,
+                        &defense,
                         now_unix_ns(),
                     );
                     hyst = next_hyst;
@@ -755,12 +813,56 @@ async fn main() -> Result<()> {
 
                     if !cancel_oids.is_empty() || !new_quotes.is_empty() {
                         match exec
-                            .execute_batch_quote(cancel_oids, new_quotes, cfg.quote.allow_alo_slide)
+                            .execute_batch_quote_with_mid(
+                                cancel_oids,
+                                new_quotes,
+                                cfg.quote.allow_alo_slide,
+                                Some(tob.mid_px),
+                            )
                             .await
                         {
                             Ok(Some((_, _, rtt_ms))) => ledger.record_rtt(rtt_ms),
                             Ok(None) => {}
                             Err(e) => tracing::error!(error = %e, "execute_batch_quote failed"),
+                        }
+                    }
+                }
+                sample_opt = wait_lighter_ref_change(&mut ref_rx, lighter_toxicity_cancel) => {
+                    if let Some(sample) = sample_opt {
+                        let now = Instant::now();
+                        if let Some(tob) = book.top_of_book() {
+                            ref_basis = basis_tracker.update(tob.mid_px, Some(sample), now);
+                        }
+                        let state = momentum.observe(Some(sample), now);
+                        momentum_state = state;
+                        // 只撤毒侧。强制减仓期间不打断卸仓单，也不碰另一侧。
+                        if !in_flatten_mode {
+                            if state.cancel_bid {
+                                match exec.cancel_side_rest(true, state.bid_cancel_reason).await {
+                                    Ok(Some(_)) => {
+                                        momentum.mark_cancel(true, now);
+                                        hyst.last_bid_px = None;
+                                        hyst.last_bid_sz = None;
+                                    }
+                                    Ok(None) => {}
+                                    Err(_) => {
+                                        momentum.mark_cancel(true, now);
+                                    }
+                                }
+                            }
+                            if state.cancel_ask {
+                                match exec.cancel_side_rest(false, state.ask_cancel_reason).await {
+                                    Ok(Some(_)) => {
+                                        momentum.mark_cancel(false, now);
+                                        hyst.last_ask_px = None;
+                                        hyst.last_ask_sz = None;
+                                    }
+                                    Ok(None) => {}
+                                    Err(_) => {
+                                        momentum.mark_cancel(false, now);
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -853,6 +955,7 @@ fn apply_ws_order_update(
                 exec.live_orders.remove(&ou.oid);
             } else {
                 let is_buy = ou.is_buy();
+                let mid_at_quote = exec.quote_mid_for_order(&ou.oid);
                 exec.live_orders.insert(
                     ou.oid.clone(),
                     LiveOrder {
@@ -860,6 +963,7 @@ fn apply_ws_order_update(
                         is_buy,
                         price: ou.px,
                         remaining_abs_sz: ou.sz.abs(),
+                        mid_at_quote,
                     },
                 );
             }
@@ -880,6 +984,7 @@ fn apply_ws_fill(
     symbol: &str,
     now: Instant,
     book: &LocalOrderBook,
+    exec: &BulkExecutor,
     inv: &mut InventoryState,
     ledger: &mut DualLedger,
 ) {
@@ -897,7 +1002,8 @@ fn apply_ws_fill(
                 return;
             }
             let mid = book.top_of_book().map(|t| t.mid_px).unwrap_or(fill.price);
-            if ledger.on_fill(&fill, mid, now) {
+            let mid_at_quote = exec.quote_mid_for_order(&fill.order_id);
+            if ledger.on_fill(&fill, mid, mid_at_quote, now) {
                 let delta = if fill.is_buy {
                     fill.size.abs()
                 } else {
@@ -1217,7 +1323,7 @@ fn handle_ws_message(
                     }
                     "fill" => {
                         handled = true;
-                        apply_ws_fill(d, symbol, now, book, inv, ledger);
+                        apply_ws_fill(d, symbol, now, book, exec, inv, ledger);
                     }
                     "positionUpdate" => {
                         handled = true;
@@ -1277,12 +1383,12 @@ fn handle_ws_message(
 
                 if let Some(fill_val) = d.get("fill") {
                     handled = true;
-                    apply_ws_fill(fill_val, symbol, now, book, inv, ledger);
+                    apply_ws_fill(fill_val, symbol, now, book, exec, inv, ledger);
                 }
                 if let Some(arr) = d.get("fills").and_then(Value::as_array) {
                     handled = true;
                     for item in arr {
-                        apply_ws_fill(item, symbol, now, book, inv, ledger);
+                        apply_ws_fill(item, symbol, now, book, exec, inv, ledger);
                     }
                 }
 
@@ -1349,6 +1455,17 @@ mod tests {
             vol_jump_cooldown_secs: 15,
             ref_basis_ema_secs: 60.0,
             ref_basis_dev_halt_bps: 5.0,
+            ref_basis_warmup_secs: 60,
+            ref_basis_deadband_bps: 0.6,
+            ref_basis_retreat_trigger_bps: 1.5,
+            ref_basis_retreat_bps: 0.8,
+            lighter_fast_window_ms: 200,
+            lighter_fast_cancel_bps: 2.0,
+            lighter_slow_window_ms: 1000,
+            lighter_slow_retreat_bps: 2.0,
+            lighter_slow_retreat_edge_bps: 1.0,
+            lighter_slow_cancel_bps: 3.0,
+            lighter_one_sided_cooldown_ms: 1000,
             flatten_timeout_secs: 120,
             flatten_log_interval_secs: 30,
             max_plausible_notional_to_equity_ratio: 5.0,
@@ -1364,6 +1481,9 @@ mod tests {
             soft_cap_ratio: 0.70,
             base_skew_bps_at_full: 0.80,
             flatten_extra_skew_bps: 0.30,
+            asym_retreat_start_ratio: 0.20,
+            asym_retreat_min_bps: 0.20,
+            asym_retreat_max_bps: 0.60,
             long_aging_start_secs: 900,
             long_aging_skew_bps_per_min: 0.04,
             long_aging_max_extra_skew_bps: 1.20,
@@ -1559,30 +1679,34 @@ mod tests {
         let mut pending_jump = false;
         let mut latest_equity = 0.0;
 
-        let mut dispatch = |data: Value| {
-            let envelope = json!({
-                "type": "account",
-                "topic": "account.<REDACTED>",
-                "data": data
-            });
-            handle_ws_message(
-                &envelope,
-                "US500-USD",
-                now,
-                180.0,
-                287.5,
-                &mut book,
-                &mut exec,
-                &mut inv,
-                &mut ledger,
-                &mut got_snap,
-                &mut pending_jump,
-                &mut latest_equity,
-            );
-        };
+        // 宏而不是长生命周期闭包：每次调用结束后释放对 exec/inv 的可变借用，断言才能穿插其间。
+        macro_rules! dispatch {
+            ($data:expr) => {{
+                let data = $data;
+                let envelope = json!({
+                    "type": "account",
+                    "topic": "account.<REDACTED>",
+                    "data": data
+                });
+                handle_ws_message(
+                    &envelope,
+                    "US500-USD",
+                    now,
+                    180.0,
+                    287.5,
+                    &mut book,
+                    &mut exec,
+                    &mut inv,
+                    &mut ledger,
+                    &mut got_snap,
+                    &mut pending_jump,
+                    &mut latest_equity,
+                );
+            }};
+        }
 
         // 1. marginUpdate + lockedAmountsUpdate + positionUpdate（2026-12-04 L8/L9/L10 脱敏样本）
-        dispatch(json!({
+        dispatch!(json!({
             "availableMargin": 299.37254703123676, "bufferedMargin": 0.8680171172014018,
             "executionImpact": -0.027735, "fees": -0.783347, "funding": -0.041034457,
             "marginBufferRate": 0.05, "marginUsed": 0.8266829687632398,
@@ -1593,9 +1717,9 @@ mod tests {
         assert!((latest_equity - 300.19923).abs() < 1e-9);
         assert!(!inv.snapshot_synced, "marginUpdate must not mark atomic snapshot_synced");
 
-        dispatch(json!({"lockedAmounts": [], "type": "lockedAmountsUpdate"}));
+        dispatch!(json!({"lockedAmounts": [], "type": "lockedAmountsUpdate"}));
 
-        dispatch(json!({
+        dispatch!(json!({
             "fairPrice": 7365.0833704, "fees": 0.0, "funding": 0.0, "impact": 13.4199,
             "iso": false, "lambda": 0.04, "leverage": 25.0, "liquidationPrice": 114047.8678982891,
             "maintenanceMargin": 0.8266829687632398, "notional": -20.66716044567944,
@@ -1609,7 +1733,7 @@ mod tests {
         assert!(!inv.snapshot_synced, "positionUpdate must not mark atomic snapshot_synced");
 
         // 2. orderUpdate: resting 写入 live_orders，working 更新剩余量，filled / partiallyFilled / cancelled / rejectedCrossing 移除
-        dispatch(json!({
+        dispatch!(json!({
             "fillSz": 0.0, "iso": false, "mk": true,
             "oid": "Aih3SxMQycVaToa1yWHKKmQrjBqCXYKVBxVHESKniDAX",
             "origSz": 0.00815005, "ot": "limit", "px": 7361.921, "r": false,
@@ -1617,7 +1741,7 @@ mod tests {
             "tif": "postOnly", "trigger": null, "ts": 1796389100000000000_u64,
             "type": "orderUpdate", "vwap": 0.0
         }));
-        dispatch(json!({
+        dispatch!(json!({
             "fillSz": 0.0, "iso": false, "mk": true,
             "oid": "EEteX2estRZWHcpimmbNaJuuac1Z6E2iZNUYrFR15Qtf",
             "origSz": -0.00814955, "ot": "limit", "px": 7362.371, "r": false,
@@ -1634,15 +1758,15 @@ mod tests {
             "price": 7361.921, "reasonCode": 0, "size": 0.00815005, "symbol": "US500-USD",
             "timestamp": 1796389105048040133_u64, "tradeId": "1017846864:5", "type": "fill"
         });
-        dispatch(buy_fill.clone());
+        dispatch!(buy_fill.clone());
         let expected_after_buy = -0.0028061 + 0.00815005;
         assert!((inv.net_size - expected_after_buy).abs() < 1e-12);
         // 幂等去重：同 tradeId 再推一次不得重复加仓
-        dispatch(buy_fill);
+        dispatch!(buy_fill);
         assert!((inv.net_size - expected_after_buy).abs() < 1e-12);
 
         // 4. orderUpdate:filled 移除 Aih3
-        dispatch(json!({
+        dispatch!(json!({
             "fillSz": 0.00815005, "iso": false, "mk": true,
             "oid": "Aih3SxMQycVaToa1yWHKKmQrjBqCXYKVBxVHESKniDAX",
             "origSz": 0.00815005, "ot": "limit", "px": 7361.921, "r": false,
@@ -1654,7 +1778,7 @@ mod tests {
         assert!(!exec.live_orders.contains_key("Aih3SxMQycVaToa1yWHKKmQrjBqCXYKVBxVHESKniDAX"));
 
         // 5. cancelOneRejected (order not found) 移除残余 EEte 且不标 unsynced
-        dispatch(json!({
+        dispatch!(json!({
             "iso": false,
             "orderId": "EEteX2estRZWHcpimmbNaJuuac1Z6E2iZNUYrFR15Qtf",
             "reason": "order not found: EEteX2estRZWHcpimmbNaJuuac1Z6E2iZNUYrFR15Qtf",
@@ -1666,7 +1790,7 @@ mod tests {
         assert!(!exec.is_orders_unsynced());
 
         // 6. cancelAllRejected (no orders found) 不标 unsynced
-        dispatch(json!({
+        dispatch!(json!({
             "iso": false,
             "reason": "no orders found for symbols: [\"US500-USD\"], for pubkey: <REDACTED>",
             "timestamp": 1796391054136514583_u64,
@@ -1675,7 +1799,7 @@ mod tests {
         assert!(!exec.is_orders_unsynced());
 
         // 7. orderUpdate:working 极小残量仍保留在 live_orders，随后 partiallyFilled 移除
-        dispatch(json!({
+        dispatch!(json!({
             "fillSz": 0.00814675, "iso": false, "mk": true,
             "oid": "3UyFm8NMKRSefobadk3NSZsD3KZ9CP8YMryGuNg44vsE",
             "origSz": -0.00814676, "ot": "limit", "px": 7354.923, "r": true,
@@ -1685,7 +1809,7 @@ mod tests {
         }));
         assert!(exec.live_orders.contains_key("3UyFm8NMKRSefobadk3NSZsD3KZ9CP8YMryGuNg44vsE"));
 
-        dispatch(json!({
+        dispatch!(json!({
             "fillSz": 0.00814676, "iso": false, "mk": true,
             "oid": "3UyFm8NMKRSefobadk3NSZsD3KZ9CP8YMryGuNg44vsE",
             "origSz": -0.00814676, "ot": "limit", "px": 7354.923, "r": true,
@@ -1776,6 +1900,7 @@ mod tests {
                 is_buy: true,
                 price: 7266.077,
                 remaining_abs_sz: 0.008257,
+                mid_at_quote: None,
             },
         );
         let tob = quote_tob_for_cycle(&book, &exec.live_orders, QuoteMode::Normal).unwrap();

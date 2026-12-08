@@ -88,13 +88,15 @@ fn parse_hl_bbo_mid(txt: &str) -> Option<f64> {
     }
 }
 
-/// 60 秒时间加权 EMA 基差追踪器：跟踪 (bulk_mid - xyz_mid) / xyz_mid * 10_000
+/// 旧口径 HL 基差估计（(bulk - ref) / ref）。实盘路径已改用 `RefBasisGuardTracker`。
+#[allow(dead_code)]
 pub struct BasisTracker {
     tau_secs: f64,
     ema_basis_bps: Option<f64>,
     last_update: Option<Instant>,
 }
 
+#[allow(dead_code)]
 impl BasisTracker {
     pub fn new(tau_secs: f64) -> Self {
         Self {

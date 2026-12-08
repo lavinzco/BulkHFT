@@ -1,4 +1,5 @@
 use anyhow::{Context, Result};
+use chrono::{DateTime, Datelike, FixedOffset, NaiveDate, Timelike, Utc, Weekday};
 use serde::Deserialize;
 use std::path::Path;
 
@@ -32,6 +33,116 @@ fn default_lighter_ws_url() -> String {
 
 fn default_lighter_ref_symbol() -> String {
     "US500".to_string()
+}
+
+fn default_open_hour_defense_enabled() -> bool {
+    true
+}
+
+fn default_open_hour_min_spread_bps() -> f64 {
+    0.80
+}
+
+fn default_open_hour_extra_edge_bps() -> f64 {
+    0.20
+}
+
+fn default_asym_retreat_start_ratio() -> f64 {
+    0.20
+}
+
+fn default_asym_retreat_min_bps() -> f64 {
+    0.20
+}
+
+fn default_asym_retreat_max_bps() -> f64 {
+    0.60
+}
+
+fn default_ref_basis_ema_secs() -> f64 {
+    120.0
+}
+
+fn default_ref_basis_warmup_secs() -> u64 {
+    60
+}
+
+fn default_ref_basis_deadband_bps() -> f64 {
+    0.6
+}
+
+fn default_ref_basis_retreat_trigger_bps() -> f64 {
+    1.5
+}
+
+fn default_ref_basis_retreat_bps() -> f64 {
+    0.8
+}
+
+fn default_lighter_fast_window_ms() -> u64 {
+    200
+}
+
+fn default_lighter_fast_cancel_bps() -> f64 {
+    2.0
+}
+
+fn default_lighter_slow_window_ms() -> u64 {
+    1000
+}
+
+fn default_lighter_slow_retreat_bps() -> f64 {
+    2.0
+}
+
+fn default_lighter_slow_retreat_edge_bps() -> f64 {
+    1.0
+}
+
+fn default_lighter_slow_cancel_bps() -> f64 {
+    3.0
+}
+
+fn default_lighter_one_sided_cooldown_ms() -> u64 {
+    1000
+}
+
+/// 美国 2007+ 夏令时：3 月第 2 个周日 07:00 UTC 起至 11 月第 1 个周日 06:00 UTC 止为 EDT。
+/// 纯 chrono 计算，不依赖 chrono-tz。
+pub fn is_us_eastern_dst(now_utc: DateTime<Utc>) -> bool {
+    let year = now_utc.year();
+    let mar1 = NaiveDate::from_ymd_opt(year, 3, 1).expect("valid March 1");
+    let first_sun_mar = 1 + (7 - mar1.weekday().num_days_from_sunday()) % 7;
+    let dst_start_utc = NaiveDate::from_ymd_opt(year, 3, first_sun_mar + 7)
+        .expect("valid 2nd Sunday of March")
+        .and_hms_opt(7, 0, 0)
+        .expect("valid time")
+        .and_utc();
+
+    let nov1 = NaiveDate::from_ymd_opt(year, 11, 1).expect("valid Nov 1");
+    let first_sun_nov = 1 + (7 - nov1.weekday().num_days_from_sunday()) % 7;
+    let dst_end_utc = NaiveDate::from_ymd_opt(year, 11, first_sun_nov)
+        .expect("valid 1st Sunday of Nov")
+        .and_hms_opt(6, 0, 0)
+        .expect("valid time")
+        .and_utc();
+
+    now_utc >= dst_start_utc && now_utc < dst_end_utc
+}
+
+/// 美东工作日 09:30–10:30（不含 10:30）为开盘首小时。周末恒为 false。
+pub fn is_us_market_open_hour_utc(now_utc: DateTime<Utc>) -> bool {
+    let offset = if is_us_eastern_dst(now_utc) {
+        FixedOffset::west_opt(4 * 3600).expect("EDT offset")
+    } else {
+        FixedOffset::west_opt(5 * 3600).expect("EST offset")
+    };
+    let et = now_utc.with_timezone(&offset);
+    if matches!(et.weekday(), Weekday::Sat | Weekday::Sun) {
+        return false;
+    }
+    let mins = et.hour() * 60 + et.minute();
+    (9 * 60 + 30..10 * 60 + 30).contains(&mins)
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -99,6 +210,13 @@ pub struct QuoteConfig {
     #[serde(default)]
     pub allow_improve_bbo_in_normal: bool,
     pub ref_basis_skew_weight: f64,
+    /// 美东开盘首小时防毒：抬高最小点差并加双边额外 edge。旧 config 省略时默认开启。
+    #[serde(default = "default_open_hour_defense_enabled")]
+    pub open_hour_defense_enabled: bool,
+    #[serde(default = "default_open_hour_min_spread_bps")]
+    pub open_hour_min_spread_bps: f64,
+    #[serde(default = "default_open_hour_extra_edge_bps")]
+    pub open_hour_extra_edge_bps: f64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -110,6 +228,13 @@ pub struct InventoryConfig {
     pub base_skew_bps_at_full: f64,
     #[serde(default = "default_flatten_extra_skew_bps")]
     pub flatten_extra_skew_bps: f64,
+    /// 744430 非对称退避：|inv_ratio| 从 start 到 soft_cap 时，只加宽加仓侧。
+    #[serde(default = "default_asym_retreat_start_ratio")]
+    pub asym_retreat_start_ratio: f64,
+    #[serde(default = "default_asym_retreat_min_bps")]
+    pub asym_retreat_min_bps: f64,
+    #[serde(default = "default_asym_retreat_max_bps")]
+    pub asym_retreat_max_bps: f64,
     pub long_aging_start_secs: u64,
     pub long_aging_skew_bps_per_min: f64,
     pub long_aging_max_extra_skew_bps: f64,
@@ -123,8 +248,31 @@ pub struct RiskConfig {
     pub vol_jump_window_ms: u64,
     pub vol_jump_halt_bps: f64,
     pub vol_jump_cooldown_secs: u64,
+    #[serde(default = "default_ref_basis_ema_secs")]
     pub ref_basis_ema_secs: f64,
     pub ref_basis_dev_halt_bps: f64,
+    #[serde(default = "default_ref_basis_warmup_secs")]
+    pub ref_basis_warmup_secs: u64,
+    #[serde(default = "default_ref_basis_deadband_bps")]
+    pub ref_basis_deadband_bps: f64,
+    #[serde(default = "default_ref_basis_retreat_trigger_bps")]
+    pub ref_basis_retreat_trigger_bps: f64,
+    #[serde(default = "default_ref_basis_retreat_bps")]
+    pub ref_basis_retreat_bps: f64,
+    #[serde(default = "default_lighter_fast_window_ms")]
+    pub lighter_fast_window_ms: u64,
+    #[serde(default = "default_lighter_fast_cancel_bps")]
+    pub lighter_fast_cancel_bps: f64,
+    #[serde(default = "default_lighter_slow_window_ms")]
+    pub lighter_slow_window_ms: u64,
+    #[serde(default = "default_lighter_slow_retreat_bps")]
+    pub lighter_slow_retreat_bps: f64,
+    #[serde(default = "default_lighter_slow_retreat_edge_bps")]
+    pub lighter_slow_retreat_edge_bps: f64,
+    #[serde(default = "default_lighter_slow_cancel_bps")]
+    pub lighter_slow_cancel_bps: f64,
+    #[serde(default = "default_lighter_one_sided_cooldown_ms")]
+    pub lighter_one_sided_cooldown_ms: u64,
     #[serde(default = "default_flatten_timeout_secs")]
     pub flatten_timeout_secs: u64,
     #[serde(default = "default_flatten_log_interval_secs")]
@@ -236,6 +384,28 @@ mod tests {
         assert_eq!(cfg.exchange.effective_ref_feed(), RefFeedSource::Lighter);
         assert_eq!(cfg.exchange.lighter_ref_symbol, "US500");
         assert!(!cfg.quote.allow_improve_bbo_in_normal);
+        assert!((cfg.inventory.hard_cap_usd - 250.0).abs() < 1e-9);
+        assert!((cfg.inventory.hard_cap_buffer_ratio - 1.15).abs() < 1e-9);
+        assert!((cfg.risk.max_plausible_notional_to_equity_ratio - 5.0).abs() < 1e-9);
+        assert!(cfg.quote.open_hour_defense_enabled);
+        assert!((cfg.quote.open_hour_min_spread_bps - 0.80).abs() < 1e-9);
+        assert!((cfg.quote.open_hour_extra_edge_bps - 0.20).abs() < 1e-9);
+        assert!((cfg.inventory.asym_retreat_start_ratio - 0.20).abs() < 1e-9);
+        assert!((cfg.inventory.asym_retreat_min_bps - 0.20).abs() < 1e-9);
+        assert!((cfg.inventory.asym_retreat_max_bps - 0.60).abs() < 1e-9);
+        assert!((cfg.risk.ref_basis_ema_secs - 120.0).abs() < 1e-9);
+        assert_eq!(cfg.risk.ref_basis_warmup_secs, 60);
+        assert!((cfg.risk.ref_basis_deadband_bps - 0.6).abs() < 1e-9);
+        assert!((cfg.risk.ref_basis_retreat_trigger_bps - 1.5).abs() < 1e-9);
+        assert!((cfg.risk.ref_basis_retreat_bps - 0.8).abs() < 1e-9);
+        assert!((cfg.risk.ref_basis_dev_halt_bps - 5.0).abs() < 1e-9);
+        assert_eq!(cfg.risk.lighter_fast_window_ms, 200);
+        assert!((cfg.risk.lighter_fast_cancel_bps - 2.0).abs() < 1e-9);
+        assert_eq!(cfg.risk.lighter_slow_window_ms, 1000);
+        assert!((cfg.risk.lighter_slow_retreat_bps - 2.0).abs() < 1e-9);
+        assert!((cfg.risk.lighter_slow_retreat_edge_bps - 1.0).abs() < 1e-9);
+        assert!((cfg.risk.lighter_slow_cancel_bps - 3.0).abs() < 1e-9);
+        assert_eq!(cfg.risk.lighter_one_sided_cooldown_ms, 1000);
 
         let mut cfg2 = cfg.clone();
         cfg2.quote.levels_per_side = 2;
@@ -243,5 +413,102 @@ mod tests {
 
         cfg2.risk.max_open_orders = Some(8);
         assert_eq!(cfg2.effective_max_open_orders(), 8);
+    }
+
+    fn utc(y: i32, m: u32, d: u32, hh: u32, mm: u32) -> DateTime<Utc> {
+        NaiveDate::from_ymd_opt(y, m, d)
+            .unwrap()
+            .and_hms_opt(hh, mm, 0)
+            .unwrap()
+            .and_utc()
+    }
+
+    #[test]
+    fn legacy_config_omitting_scheme15_keys_boots_with_code_defaults() {
+        let raw = r#"
+[exchange]
+symbol = "US500-USD"
+rest_base_url = "https://mainnet-api1.bulk.trade/api/v1"
+ws_url = "wss://mainnet-ws1.bulk.trade"
+enable_hl_ref = true
+hl_ws_url = "wss://api.hyperliquid.xyz/ws"
+hl_ref_coin = "xyz:SP500"
+
+[quote]
+min_spread_bps = 0.40
+levels_per_side = 1
+level_notional_usd = 60.0
+level_step_bps = 0.35
+base_edge_offset_bps = 0.0
+price_hysteresis_bps = 0.15
+size_hysteresis_ratio = 0.15
+allow_alo_slide = false
+ref_basis_skew_weight = 0.0
+
+[inventory]
+hard_cap_usd = 250.0
+soft_cap_ratio = 0.70
+base_skew_bps_at_full = 0.80
+long_aging_start_secs = 900
+long_aging_skew_bps_per_min = 0.04
+long_aging_max_extra_skew_bps = 1.20
+
+[risk]
+hourly_loss_limit_usd = 10.0
+daily_loss_limit_usd = 20.0
+ws_stale_timeout_ms = 1500
+vol_jump_window_ms = 1000
+vol_jump_halt_bps = 5.0
+vol_jump_cooldown_secs = 15
+ref_basis_ema_secs = 60.0
+ref_basis_dev_halt_bps = 5.0
+quote_actions_per_sec = 3.0
+quote_burst = 10.0
+cancel_reserve_actions_per_sec = 1.0
+cancel_reserve_burst = 16.0
+
+[telemetry]
+ledger_dir = "logs"
+est_maker_rebate_bps = 0.5
+"#;
+        let cfg: AppConfig = toml::from_str(raw).unwrap();
+        assert!((cfg.inventory.hard_cap_usd - 250.0).abs() < 1e-9);
+        assert!((cfg.inventory.hard_cap_buffer_ratio - 1.15).abs() < 1e-9);
+        assert!((cfg.risk.max_plausible_notional_to_equity_ratio - 5.0).abs() < 1e-9);
+        assert!(!cfg.quote.allow_improve_bbo_in_normal);
+        assert!(cfg.quote.open_hour_defense_enabled);
+        assert!((cfg.quote.open_hour_min_spread_bps - 0.80).abs() < 1e-9);
+        assert!((cfg.quote.open_hour_extra_edge_bps - 0.20).abs() < 1e-9);
+        assert!((cfg.inventory.asym_retreat_start_ratio - 0.20).abs() < 1e-9);
+        assert!((cfg.risk.ref_basis_ema_secs - 60.0).abs() < 1e-9);
+        assert_eq!(cfg.risk.ref_basis_warmup_secs, 60);
+        assert!((cfg.risk.ref_basis_retreat_bps - 0.8).abs() < 1e-9);
+        assert_eq!(cfg.risk.lighter_fast_window_ms, 200);
+        assert_eq!(cfg.risk.lighter_one_sided_cooldown_ms, 1000);
+        assert!(cfg.exchange.effective_ref_feed() == RefFeedSource::Lighter);
+    }
+
+    #[test]
+    fn us_open_hour_follows_eastern_dst_and_skips_weekends() {
+        assert!(!is_us_eastern_dst(utc(2026, 3, 8, 6, 59)));
+        assert!(is_us_eastern_dst(utc(2026, 3, 8, 7, 0)));
+        assert!(is_us_eastern_dst(utc(2026, 7, 6, 12, 0)));
+        assert!(is_us_eastern_dst(utc(2026, 11, 1, 5, 59)));
+        assert!(!is_us_eastern_dst(utc(2026, 11, 1, 6, 0)));
+        assert!(!is_us_eastern_dst(utc(2026, 12, 4, 12, 0)));
+
+        // 2026-12-04 Friday EST (UTC-5): 09:30–10:30 ET = 14:30–15:30 UTC
+        assert!(!is_us_market_open_hour_utc(utc(2026, 12, 4, 14, 29)));
+        assert!(is_us_market_open_hour_utc(utc(2026, 12, 4, 14, 30)));
+        assert!(is_us_market_open_hour_utc(utc(2026, 12, 4, 15, 29)));
+        assert!(!is_us_market_open_hour_utc(utc(2026, 12, 4, 15, 30)));
+        // Saturday
+        assert!(!is_us_market_open_hour_utc(utc(2026, 12, 5, 14, 30)));
+
+        // 2026-07-06 Monday EDT (UTC-4): 09:30–10:30 ET = 13:30–14:30 UTC
+        assert!(!is_us_market_open_hour_utc(utc(2026, 7, 6, 13, 29)));
+        assert!(is_us_market_open_hour_utc(utc(2026, 7, 6, 13, 30)));
+        assert!(is_us_market_open_hour_utc(utc(2026, 7, 6, 14, 29)));
+        assert!(!is_us_market_open_hour_utc(utc(2026, 7, 6, 14, 30)));
     }
 }
